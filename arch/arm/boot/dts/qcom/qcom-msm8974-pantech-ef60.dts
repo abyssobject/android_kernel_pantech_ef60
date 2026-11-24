@@ -23,10 +23,14 @@
 	compatible = "pantech,ef60", "qcom,msm8974";
 	chassis-type = "handset";
 
-	/* Pantech LK selects the appended DTB by <platform-id hw-subtype version> */
-	qcom,msm-id = <126 606 0x20002>,
-		      <185 606 0x20002>,
-		      <186 606 0x20002>;
+	/*
+	 * Pantech LK selects the DTB by <chipset platform-id version>.
+	 * platform-id: 606 = IM-A900S (ef60s), 616 = IM-A900K (ef61k), 626 = IM-A900L (ef62l)
+	 * (same table as the stock QCDT of the downstream boot.img)
+	 */
+	qcom,msm-id = <126 606 0x20002>, <185 606 0x20002>, <186 606 0x20002>,
+		      <126 616 0x20002>, <185 616 0x20002>, <186 616 0x20002>,
+		      <126 626 0x20002>, <185 626 0x20002>, <186 626 0x20002>;
 
 	aliases {
 		mmc0 = &sdhc_1;
