@@ -1,0 +1,647 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Pantech VEGA Secret UP (IM-A900S/K/L, "ef60")
+ *
+ * Hardware description derived from the Pantech downstream device tree
+ * (msm8974-v2.2-ef60s-tp20.dts, msm8974-ef60s.dtsi, dsi-panel-r63311-1080p-video-ef60.dtsi,
+ *  msm8974-pmic-smb347.dtsi, msm8974-pmic-max17058-blsp5.dtsi) of
+ * https://github.com/sky-vega-dev-team/kernel_pantech_msm8x74 (lineage-21.0).
+ * Regulator voltages follow the standard MSM8974 MTP layout used by the
+ * other upstream MSM8974 boards; values that are not confirmed on the
+ * device are marked "TODO(verify)".
+ */
+/dts-v1/;
+
+#include "qcom-msm8974.dtsi"
+#include "pm8841.dtsi"
+#include "pm8941.dtsi"
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+
+/ {
+	model = "Pantech VEGA Secret UP (IM-A900)";
+	compatible = "pantech,ef60", "qcom,msm8974";
+	chassis-type = "handset";
+
+	/* Pantech LK selects the appended DTB by <platform-id hw-subtype version> */
+	qcom,msm-id = <126 606 0x20002>,
+		      <185 606 0x20002>,
+		      <186 606 0x20002>;
+
+	aliases {
+		mmc0 = &sdhc_1;
+		serial0 = &blsp2_uart4;	/* serial@f9960000, downstream console */
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	reserved-memory {
+		/* downstream qcom,msm-mem-hole <0x7b00000 0x5f00000>, start below mpss_region */
+		pantech_hole0: memory@7b00000 {
+			reg = <0x07b00000 0x500000>;
+			no-map;
+		};
+
+		/* pstore/ramoops for post-mortem kernel logs (no UART on retail units) */
+		ramoops@3e8e0000 {
+			compatible = "ramoops";
+			reg = <0x3e8e0000 0x200000>;
+			record-size = <0x20000>;
+			console-size = <0x100000>;
+			pmsg-size = <0x20000>;
+			ecc-size = <16>;
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&gpio_keys_pin_a>;
+
+		key-volume-up {
+			label = "volume_up";
+			gpios = <&pm8941_gpios 5 GPIO_ACTIVE_LOW>;
+			linux,input-type = <1>;
+			linux,code = <KEY_VOLUMEUP>;
+			debounce-interval = <15>;
+			wakeup-source;
+		};
+
+		key-volume-down {
+			label = "volume_down";
+			gpios = <&pm8941_gpios 2 GPIO_ACTIVE_LOW>;
+			linux,input-type = <1>;
+			linux,code = <KEY_VOLUMEDOWN>;
+			debounce-interval = <15>;
+			wakeup-source;
+		};
+
+		key-home {
+			label = "home";
+			gpios = <&pm8941_gpios 7 GPIO_ACTIVE_LOW>;
+			linux,input-type = <1>;
+			linux,code = <KEY_HOME>;
+			debounce-interval = <15>;
+			wakeup-source;
+		};
+	};
+
+	vreg_vph_pwr: vreg-vph-pwr {
+		compatible = "regulator-fixed";
+		regulator-name = "vph-pwr";
+		regulator-min-microvolt = <3600000>;
+		regulator-max-microvolt = <3600000>;
+		regulator-always-on;
+	};
+
+	vreg_boost: vreg-boost {
+		compatible = "regulator-fixed";
+		regulator-name = "vreg-boost";
+		regulator-min-microvolt = <3150000>;
+		regulator-max-microvolt = <3150000>;
+		regulator-always-on;
+		regulator-boot-on;
+		vin-supply = <&vreg_vph_pwr>;
+	};
+
+	/* Touch DVDD, GPIO 94 (GPIO_TOUCH_DVDD) */
+	vreg_touch_dvdd: vreg-touch-dvdd {
+		compatible = "regulator-fixed";
+		regulator-name = "touch-dvdd";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&tlmm 94 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <5000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&touch_dvdd_pin>;
+	};
+
+	/* LCD external supplies (mdss_dsi.c, CONFIG_F_SKYDISP_EF60_SS) */
+	vreg_lcd_vci: vreg-lcd-vci {
+		compatible = "regulator-fixed";
+		regulator-name = "lcd-vci";
+		gpio = <&tlmm 34 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+		vin-supply = <&vreg_vph_pwr>;
+	};
+
+	vreg_lcd_vddio_sw: vreg-lcd-vddio-sw {
+		compatible = "regulator-fixed";
+		regulator-name = "lcd-vddio-switch";
+		gpio = <&tlmm 69 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+		vin-supply = <&pm8941_s3>;
+	};
+
+	vreg_lcd_vddio: vreg-lcd-vddio {
+		compatible = "regulator-fixed";
+		regulator-name = "lcd-vddio";
+		gpio = <&tlmm 14 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+		vin-supply = <&vreg_lcd_vddio_sw>;
+	};
+};
+
+/* Touchscreen: Atmel mXT540S @0x4a, CHG = GPIO 61, RST = GPIO 60, AVDD = L10 2.8V */
+&blsp1_i2c2 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	touchscreen@4a {
+		compatible = "atmel,maxtouch";
+		reg = <0x4a>;
+		interrupts-extended = <&tlmm 61 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&tlmm 60 GPIO_ACTIVE_LOW>;
+		vdda-supply = <&pm8941_l10>;
+		vdd-supply = <&vreg_touch_dvdd>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&touch_pin>;
+	};
+};
+
+&soc {
+	/* BLSP1 QUP5 (downstream i2c@f9927000): MAX17058 fuel gauge */
+	blsp1_i2c5: i2c@f9927000 {
+		status = "okay";
+		compatible = "qcom,i2c-qup-v2.1.1";
+		reg = <0xf9927000 0x1000>;
+		interrupts = <GIC_SPI 99 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&gcc GCC_BLSP1_QUP5_I2C_APPS_CLK>, <&gcc GCC_BLSP1_AHB_CLK>;
+		clock-names = "core", "iface";
+		clock-frequency = <400000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&blsp1_i2c5_pins>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		fuel-gauge@36 {
+			compatible = "maxim,max17058";
+			reg = <0x36>;
+		};
+	};
+
+	/* BLSP2 QUP3 (downstream i2c@f9965000): LP5523 LED controller */
+	blsp2_i2c3: i2c@f9965000 {
+		status = "okay";
+		compatible = "qcom,i2c-qup-v2.1.1";
+		reg = <0xf9965000 0x1000>;
+		interrupts = <GIC_SPI 103 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&gcc GCC_BLSP2_QUP3_I2C_APPS_CLK>, <&gcc GCC_BLSP2_AHB_CLK>;
+		clock-names = "core", "iface";
+		clock-frequency = <400000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&blsp2_i2c3_pins>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		led-controller@32 {
+			compatible = "national,lp5523";
+			reg = <0x32>;
+			clock-mode = /bits/ 8 <1>;
+			enable-gpios = <&tlmm 16 GPIO_ACTIVE_HIGH>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			/* TODO(verify): channel -> colour mapping, touch-key backlight = ch 4,5 */
+			led@4 {
+				reg = <4>;
+				chan-name = "button-backlight-0";
+				led-cur = /bits/ 8 <40>;
+				max-cur = /bits/ 8 <250>;
+			};
+			led@5 {
+				reg = <5>;
+				chan-name = "button-backlight-1";
+				led-cur = /bits/ 8 <40>;
+				max-cur = /bits/ 8 <250>;
+			};
+		};
+	};
+};
+
+/* BLSP2 QUP5 (i2c@f9967000): SMB349 charger @0x06, ISA1200 haptics @0x48 */
+&blsp2_i2c5 {
+	status = "okay";
+	clock-frequency = <100000>;
+
+	/*
+	 * SMB349 has no upstream driver (smb347-charger handles smb345/347/358 only).
+	 * TODO: add smb349 support to smb347-charger.c and describe it here.
+	 */
+
+	haptics@48 {
+		compatible = "imagis,isa1200";
+		reg = <0x48>;
+		vdd-supply = <&pm8941_s3>;
+		vddp-supply = <&pm8941_s3>;
+		control-gpios = <&tlmm 86 GPIO_ACTIVE_HIGH>;
+		/* TODO(verify): downstream uses the PWM/ext-clk mode (mode-ctrl = 2, pwm-div = 256) */
+	};
+};
+
+&blsp2_uart4 {
+	status = "okay";
+};
+
+&mdss {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	status = "okay";
+
+	vdda-supply = <&pm8941_l2>;
+	vdd-supply = <&pm8941_lvs3>;
+	vddio-supply = <&pm8941_l12>;
+
+	panel: panel@0 {
+		reg = <0>;
+		compatible = "pantech,ef60-r63311";
+
+		vci-supply = <&vreg_lcd_vci>;
+		vddio-sw-supply = <&vreg_lcd_vddio_sw>;
+		vddio-supply = <&vreg_lcd_vddio>;
+		reset-gpios = <&tlmm 13 GPIO_ACTIVE_LOW>;
+		backlight-enable-gpios = <&tlmm 57 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&panel_pin>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	remote-endpoint = <&panel_in>;
+	data-lanes = <0 1 2 3>;
+};
+
+&mdss_dsi0_phy {
+	status = "okay";
+	vddio-supply = <&pm8941_l12>;
+};
+
+&pm8941_gpios {
+	gpio_keys_pin_a: gpio-keys-active-state {
+		pins = "gpio2", "gpio5", "gpio7";
+		function = "normal";
+		bias-pull-up;
+		power-source = <PM8941_GPIO_S3>;
+	};
+};
+
+&pronto {
+	vddmx-supply = <&pm8841_s1>;
+	vddpx-supply = <&pm8941_s3>;
+
+	pinctrl-names = "default";
+	pinctrl-0 = <&wcnss_pin_a>;
+
+	status = "okay";
+
+	iris {
+		vddxo-supply = <&pm8941_l6>;
+		vddrfa-supply = <&pm8941_l11>;
+		vddpa-supply = <&pm8941_l19>;
+		vdddig-supply = <&pm8941_s3>;
+	};
+
+	smd-edge {
+		qcom,remote-pid = <4>;
+		label = "pronto";
+
+		wcnss {
+			status = "okay";
+		};
+	};
+};
+
+&remoteproc_adsp {
+	cx-supply = <&pm8841_s2>;
+	status = "okay";
+};
+
+&remoteproc_mss {
+	cx-supply = <&pm8841_s2>;
+	mss-supply = <&pm8841_s3>;
+	mx-supply = <&pm8841_s1>;
+	pll-supply = <&pm8941_l12>;
+	status = "okay";
+};
+
+&rpm_requests {
+	regulators-0 {
+		compatible = "qcom,rpm-pm8841-regulators";
+
+		pm8841_s1: s1 {
+			regulator-min-microvolt = <675000>;
+			regulator-max-microvolt = <1050000>;
+		};
+
+		pm8841_s2: s2 {
+			regulator-min-microvolt = <500000>;
+			regulator-max-microvolt = <1050000>;
+		};
+
+		pm8841_s3: s3 {
+			regulator-min-microvolt = <1050000>;
+			regulator-max-microvolt = <1050000>;
+		};
+
+		pm8841_s4: s4 {
+			regulator-min-microvolt = <815000>;
+			regulator-max-microvolt = <900000>;
+		};
+	};
+
+	regulators-1 {
+		compatible = "qcom,rpm-pm8941-regulators";
+
+		vdd_l1_l3-supply = <&pm8941_s1>;
+		vdd_l2_lvs1_2_3-supply = <&pm8941_s3>;
+		vdd_l4_l11-supply = <&pm8941_s1>;
+		vdd_l5_l7-supply = <&pm8941_s2>;
+		vdd_l6_l12_l14_l15-supply = <&pm8941_s2>;
+		vdd_l8_l16_l18_l19-supply = <&vreg_vph_pwr>;
+		vdd_l9_l10_l17_l22-supply = <&vreg_boost>;
+		vdd_l13_l20_l23_l24-supply = <&vreg_boost>;
+		vdd_l21-supply = <&vreg_boost>;
+
+		pm8941_s1: s1 {
+			regulator-min-microvolt = <1300000>;
+			regulator-max-microvolt = <1300000>;
+			regulator-always-on;
+			regulator-boot-on;
+		};
+
+		pm8941_s2: s2 {
+			regulator-min-microvolt = <2150000>;
+			regulator-max-microvolt = <2150000>;
+			regulator-boot-on;
+		};
+
+		pm8941_s3: s3 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-always-on;
+			regulator-boot-on;
+		};
+
+		pm8941_l1: l1 {
+			regulator-min-microvolt = <1225000>;
+			regulator-max-microvolt = <1225000>;
+			regulator-always-on;
+			regulator-boot-on;
+		};
+
+		pm8941_l2: l2 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+		};
+
+		pm8941_l3: l3 {
+			regulator-min-microvolt = <1225000>;
+			regulator-max-microvolt = <1225000>;
+		};
+
+		pm8941_l4: l4 {
+			regulator-min-microvolt = <1225000>;
+			regulator-max-microvolt = <1225000>;
+		};
+
+		pm8941_l5: l5 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8941_l6: l6 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-boot-on;
+		};
+
+		pm8941_l7: l7 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-boot-on;
+		};
+
+		pm8941_l8: l8 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8941_l9: l9 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2950000>;
+		};
+
+		/* touch AVDD 2.8V (TSP_Power_Pin_Init) */
+		pm8941_l10: l10 {
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+		};
+
+		pm8941_l11: l11 {
+			regulator-min-microvolt = <1300000>;
+			regulator-max-microvolt = <1300000>;
+		};
+
+		pm8941_l12: l12 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-always-on;
+			regulator-boot-on;
+		};
+
+		pm8941_l13: l13 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2950000>;
+			regulator-boot-on;
+		};
+
+		pm8941_l14: l14 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8941_l15: l15 {
+			regulator-min-microvolt = <2050000>;
+			regulator-max-microvolt = <2050000>;
+		};
+
+		pm8941_l16: l16 {
+			regulator-min-microvolt = <2700000>;
+			regulator-max-microvolt = <2700000>;
+		};
+
+		pm8941_l17: l17 {
+			regulator-min-microvolt = <2700000>;
+			regulator-max-microvolt = <2700000>;
+		};
+
+		pm8941_l18: l18 {
+			regulator-min-microvolt = <2850000>;
+			regulator-max-microvolt = <2850000>;
+		};
+
+		pm8941_l19: l19 {
+			regulator-min-microvolt = <2900000>;
+			regulator-max-microvolt = <3350000>;
+		};
+
+		/* eMMC VCC */
+		pm8941_l20: l20 {
+			regulator-min-microvolt = <2950000>;
+			regulator-max-microvolt = <2950000>;
+			regulator-system-load = <200000>;
+			regulator-allow-set-load;
+			regulator-boot-on;
+		};
+
+		pm8941_l21: l21 {
+			regulator-min-microvolt = <2950000>;
+			regulator-max-microvolt = <2950000>;
+			regulator-boot-on;
+		};
+
+		pm8941_l22: l22 {
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3300000>;
+		};
+
+		pm8941_l23: l23 {
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3000000>;
+		};
+
+		pm8941_l24: l24 {
+			regulator-min-microvolt = <3075000>;
+			regulator-max-microvolt = <3075000>;
+			regulator-boot-on;
+		};
+
+		pm8941_lvs1: lvs1 {};
+		pm8941_lvs2: lvs2 {};
+		pm8941_lvs3: lvs3 {};
+	};
+};
+
+&sdhc_1 {
+	status = "okay";
+
+	vmmc-supply = <&pm8941_l20>;
+	vqmmc-supply = <&pm8941_s3>;
+
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&sdc1_on>;
+	pinctrl-1 = <&sdc1_off>;
+};
+
+&tlmm {
+	sdc1_on: sdc1-on-state {
+		clk-pins {
+			pins = "sdc1_clk";
+			drive-strength = <16>;	/* qcom,pad-drv-on = <0x7 0x4 0x4> */
+			bias-disable;
+		};
+
+		cmd-data-pins {
+			pins = "sdc1_cmd", "sdc1_data";
+			drive-strength = <10>;
+			bias-pull-up;
+		};
+	};
+
+	blsp1_i2c5_pins: blsp1-i2c5-default-state {
+		pins = "gpio19", "gpio20";
+		function = "blsp_i2c5";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	blsp2_i2c3_pins: blsp2-i2c3-default-state {
+		pins = "gpio51", "gpio52";
+		function = "blsp_i2c9";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	touch_pin: touch-state {
+		int-pins {
+			pins = "gpio61";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		reset-pins {
+			pins = "gpio60";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
+
+	touch_dvdd_pin: touch-dvdd-state {
+		pins = "gpio94";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	panel_pin: panel-state {
+		pins = "gpio13", "gpio57";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	wcnss_pin_a: wcnss-pin-active-state {
+		wlan-pins {
+			pins = "gpio36", "gpio37", "gpio38", "gpio39", "gpio40";
+			function = "wlan";
+			drive-strength = <6>;
+			bias-pull-down;
+		};
+
+		bt-pins {
+			pins = "gpio35", "gpio43", "gpio44";
+			function = "bt";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+	};
+};
+
+&usb {
+	status = "okay";
+
+	phys = <&usb_hs1_phy>;
+	phy-select = <&tcsr 0xb000 0>;
+	extcon = <&smbb>, <&usb_id>;
+	vbus-supply = <&chg_otg>;
+
+	hnp-disable;
+	srp-disable;
+	adp-disable;
+};
+
+&usb_hs1_phy {
+	status = "okay";
+
+	v1p8-supply = <&pm8941_l6>;
+	v3p3-supply = <&pm8941_l24>;
+
+	qcom,init-seq = /bits/ 8 <0x1 0x64>;
+};

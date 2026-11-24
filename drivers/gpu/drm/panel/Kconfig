@@ -435,6 +435,16 @@ config DRM_PANEL_JDI_LT070ME05000
 	  The panel has a 1200(RGB)×1920 (WUXGA) resolution and uses
 	  24 bit per pixel.
 
+config DRM_PANEL_PANTECH_EF60_R63311
+	tristate "Pantech VEGA Secret UP (ef60) R63311 1080p DSI panel"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y here if you want to enable support for the Renesas R63311
+	  based 1080x1920 video mode DSI panel of the Pantech VEGA Secret UP
+	  (IM-A900S/K/L).
+
 config DRM_PANEL_JDI_R63452
 	tristate "JDI R63452 Full HD DSI panel"
 	depends on OF
