@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ef60 experiment: enable the Adreno 330 with its SMMU.
+ * Downstream (msm8974-v2-iommu.dtsi "kgsl_iommu"): qcom,msm-smmu-v1 @0xfdb10000 size 0x10000,
+ * global IRQ 38, contexts gfx3d_user @0xfdb18000 (SID 0), gfx3d_priv @0xfdb19000 (SID 1),
+ * gfx3d_spare @0xfdb1a000 (SID 2), context IRQ 241, no secure id (programmed by the HLOS),
+ * i.e. an ARM SMMUv1 with a 32 KiB global space followed by 4 KiB context banks.
+ */
+#include "qcom-msm8974-pantech-ef60.dts"
+
+&soc {
+	gpu_iommu: iommu@fdb10000 {
+		compatible = "arm,smmu-v1";
+		reg = <0xfdb10000 0x10000>;
+		#global-interrupts = <1>;
+		interrupts = <GIC_SPI 38 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 241 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 241 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 241 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		/*
+		 * Downstream clock-8974.c: iface = oxilicx_ahb, core = oxilicx_axi and
+		 * alt_core = oxili_gfx3d. The first ID register read hard-reset the SoC
+		 * when only AHB/AXI were on, so the GFX3D core clock is required too.
+		 */
+		clocks = <&mmcc OXILICX_AHB_CLK>, <&mmcc OXILICX_AXI_CLK>,
+			 <&mmcc OXILI_GFX3D_CLK>;
+		clock-names = "iface", "bus", "core";
+		assigned-clocks = <&mmcc OXILI_GFX3D_CLK>;
+		assigned-clock-rates = <200000000>;
+		power-domains = <&mmcc OXILICX_GDSC>;
+	};
+};
+
+/* keep a torn last ramoops record readable while debugging hard resets */
+&{/reserved-memory/ramoops@3e8e0000} {
+	ecc-size = <0>;
+};
+
+&gpu {
+	iommus = <&gpu_iommu 0>;
+	status = "okay";
+};
