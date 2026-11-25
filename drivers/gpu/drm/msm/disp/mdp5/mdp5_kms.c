@@ -8,6 +8,9 @@
 #include <linux/delay.h>
 #include <linux/interconnect.h>
 #include <linux/of_irq.h>
+#include <linux/of.h>
+#include <linux/pm_runtime.h>
+#include <linux/workqueue.h>
 
 #include <drm/drm_debugfs.h>
 #include <drm/drm_drv.h>
@@ -496,6 +499,53 @@ static int get_clk(struct platform_device *pdev, struct clk **clkp,
 
 static int mdp5_init(struct platform_device *pdev, struct drm_device *dev);
 
+/*
+ * ef60 bring-up diagnostics, read-only: every 2 s for 3 minutes, while the MDP
+ * is runtime-active, log whether INTF1 is scanning (frame/line counters), the
+ * raw interrupt status (underrun bits), CTL0/LM0 staging and the DMA0 fetch
+ * address/format. Used to tell "MDP stopped" from "MDP scans wrong pixels".
+ */
+static struct mdp5_kms *ef60_dbg_kms;
+static struct delayed_work ef60_dbg_work;
+static unsigned int ef60_dbg_ticks;
+
+static void ef60_mdp_dbg(struct work_struct *work)
+{
+	struct mdp5_kms *k = ef60_dbg_kms;
+	struct device *dev = &k->pdev->dev;
+	int act = pm_runtime_get_if_active(dev);
+
+	if (act > 0) {
+		pr_info("ef60 mdp t%u: intf1 en %x frame %08x line %08x sel %08x | intr st %08x en %08x | ctl0 op %08x lay0 %08x | dma0 addr %08x fmt %08x\n",
+			ef60_dbg_ticks,
+			mdp5_read(k, REG_MDP5_INTF_TIMING_ENGINE_EN(1)),
+			mdp5_read(k, REG_MDP5_INTF_FRAME_COUNT(1)),
+			mdp5_read(k, REG_MDP5_INTF_LINE_COUNT(1)),
+			mdp5_read(k, REG_MDP5_DISP_INTF_SEL),
+			mdp5_read(k, REG_MDP5_INTR_STATUS),
+			mdp5_read(k, REG_MDP5_INTR_EN),
+			mdp5_read(k, REG_MDP5_CTL_OP(0)),
+			mdp5_read(k, REG_MDP5_CTL_LAYER_REG(0, 0)),
+			mdp5_read(k, REG_MDP5_PIPE_SRC0_ADDR(SSPP_DMA0)),
+			mdp5_read(k, REG_MDP5_PIPE_SRC_FORMAT(SSPP_DMA0)));
+		pm_runtime_put(dev);
+	} else {
+		pr_info("ef60 mdp t%u: not runtime-active (%d)\n", ef60_dbg_ticks, act);
+	}
+
+	if (++ef60_dbg_ticks < 90)
+		schedule_delayed_work(&ef60_dbg_work, 2 * HZ);
+}
+
+static void ef60_mdp_dbg_start(struct mdp5_kms *mdp5_kms)
+{
+	if (!of_machine_is_compatible("pantech,ef60"))
+		return;
+	ef60_dbg_kms = mdp5_kms;
+	INIT_DELAYED_WORK(&ef60_dbg_work, ef60_mdp_dbg);
+	schedule_delayed_work(&ef60_dbg_work, 2 * HZ);
+}
+
 static int mdp5_kms_init(struct drm_device *dev)
 {
 	struct msm_drm_private *priv = dev->dev_private;
@@ -560,6 +610,8 @@ static int mdp5_kms_init(struct drm_device *dev)
 
 	dev->max_vblank_count = 0; /* max_vblank_count is set on each CRTC */
 	dev->vblank_disable_immediate = true;
+
+	ef60_mdp_dbg_start(mdp5_kms);
 
 	return 0;
 }
