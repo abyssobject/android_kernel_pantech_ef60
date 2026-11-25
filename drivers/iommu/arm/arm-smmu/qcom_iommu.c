@@ -30,6 +30,7 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/workqueue.h>
 
 #include "arm-smmu.h"
 
@@ -99,6 +100,11 @@ struct qcom_iommu_dev {
 	u32			 sec_id;
 	bool			 non_secure;
 	u8			 max_asid;
+	/* ef60 diagnostics: fault status polling + one hardware translation */
+	struct delayed_work	 dbg_work;
+	unsigned int		 dbg_ticks;
+	unsigned int		 dbg_logs;
+	bool			 dbg_ats_done;
 	struct qcom_iommu_ctx	*ctxs[];   /* indexed by asid */
 };
 
@@ -129,6 +135,9 @@ struct qcom_iommu_domain {
 	struct iommu_domain	 domain;
 	struct qcom_iommu_dev	*iommu;
 	struct iommu_fwspec	*fwspec;
+	/* first multi-page mapping, used by the translation self-check */
+	unsigned long		 dbg_iova;
+	phys_addr_t		 dbg_pa;
 };
 
 static struct qcom_iommu_domain *to_qcom_iommu_domain(struct iommu_domain *dom)
@@ -288,6 +297,68 @@ static irqreturn_t qcom_iommu_fault(int irq, void *dev)
 	iommu_writel(ctx, ARM_SMMU_CB_RESUME, ARM_SMMU_RESUME_TERMINATE);
 
 	return IRQ_HANDLED;
+}
+
+/*
+ * Read-only diagnostics for the TZ-managed MSM8974 MDP instance: its context
+ * fault interrupt has never fired although the display underruns, so poll the
+ * fault status while the instance is powered, and run one hardware stage-1
+ * translation (ATS1PR) of a mapped IOVA to compare with the page table.
+ * Runs for two minutes after probe, logs at most 20 fault lines.
+ */
+static void qcom_iommu_dbg_work(struct work_struct *work)
+{
+	struct qcom_iommu_dev *qi = container_of(to_delayed_work(work),
+						 struct qcom_iommu_dev, dbg_work);
+	unsigned int i;
+
+	if (pm_runtime_get_if_active(qi->dev) <= 0)
+		goto again;
+
+	for (i = 0; i <= qi->max_asid; i++) {
+		struct qcom_iommu_ctx *ctx = qi->ctxs[i];
+		struct qcom_iommu_domain *qd;
+		u32 fsr, atsr;
+
+		if (!ctx || !ctx->domain || ctx->secured_ctx)
+			continue;
+
+		fsr = iommu_readl(ctx, ARM_SMMU_CB_FSR);
+		if (fsr && qi->dbg_logs < 20) {
+			qi->dbg_logs++;
+			dev_info(qi->dev,
+				 "poll ctx%u: fsr %08x far %08x fsynr0 %08x sctlr %08x ttbr0 %08x\n",
+				 ctx->asid, fsr, iommu_readl(ctx, ARM_SMMU_CB_FAR),
+				 iommu_readl(ctx, ARM_SMMU_CB_FSYNR0),
+				 iommu_readl(ctx, ARM_SMMU_CB_SCTLR),
+				 iommu_readl(ctx, ARM_SMMU_CB_TTBR0));
+			iommu_writel(ctx, ARM_SMMU_CB_FSR, fsr);
+		}
+
+		qd = to_qcom_iommu_domain(ctx->domain);
+		if (qi->dbg_ats_done || !qd->dbg_iova)
+			continue;
+		qi->dbg_ats_done = true;
+		iommu_writel(ctx, ARM_SMMU_CB_ATS1PR, qd->dbg_iova & ~0xfffUL);
+		if (readl_poll_timeout_atomic(ctx->base + ARM_SMMU_CB_ATSR, atsr,
+					      !(atsr & ARM_SMMU_CB_ATSR_ACTIVE),
+					      5, 2000)) {
+			dev_info(qi->dev, "ats ctx%u: iova %08lx timeout\n",
+				 ctx->asid, qd->dbg_iova);
+			continue;
+		}
+		dev_info(qi->dev,
+			 "ats ctx%u: iova %08lx expect pa %pa -> par %08x_%08x sw %pa\n",
+			 ctx->asid, qd->dbg_iova, &qd->dbg_pa,
+			 iommu_readl(ctx, ARM_SMMU_CB_PAR + 4),
+			 iommu_readl(ctx, ARM_SMMU_CB_PAR),
+			 &(phys_addr_t){ qd->pgtbl_ops ?
+				qd->pgtbl_ops->iova_to_phys(qd->pgtbl_ops, qd->dbg_iova) : 0 });
+	}
+	pm_runtime_put(qi->dev);
+again:
+	if (++qi->dbg_ticks < 240)
+		schedule_delayed_work(&qi->dbg_work, HZ / 2);
 }
 
 static void qcom_iommu_bfb_setup(struct qcom_iommu_dev *qcom_iommu)
@@ -667,6 +738,10 @@ static int qcom_iommu_map(struct iommu_domain *domain, unsigned long iova,
 
 	spin_lock_irqsave(&qcom_domain->pgtbl_lock, flags);
 	ret = ops->map_pages(ops, iova, paddr, pgsize, pgcount, prot, GFP_ATOMIC, mapped);
+	if (!ret && !qcom_domain->dbg_iova && pgsize * pgcount >= 4 * SZ_4K) {
+		qcom_domain->dbg_iova = iova;
+		qcom_domain->dbg_pa = paddr;
+	}
 	spin_unlock_irqrestore(&qcom_domain->pgtbl_lock, flags);
 	return ret;
 }
@@ -1125,6 +1200,11 @@ static int qcom_iommu_device_probe(struct platform_device *pdev)
 		pm_runtime_put_sync(dev);
 	}
 
+	if (qcom_iommu->cfg && qcom_iommu->cfg->halt) {
+		INIT_DELAYED_WORK(&qcom_iommu->dbg_work, qcom_iommu_dbg_work);
+		schedule_delayed_work(&qcom_iommu->dbg_work, 2 * HZ);
+	}
+
 	return 0;
 
 err_iommu_unregister:
@@ -1138,6 +1218,8 @@ static void qcom_iommu_device_remove(struct platform_device *pdev)
 {
 	struct qcom_iommu_dev *qcom_iommu = platform_get_drvdata(pdev);
 
+	if (qcom_iommu->cfg && qcom_iommu->cfg->halt)
+		cancel_delayed_work_sync(&qcom_iommu->dbg_work);
 	pm_runtime_force_suspend(&pdev->dev);
 	platform_set_drvdata(pdev, NULL);
 	iommu_device_sysfs_remove(&qcom_iommu->iommu);
