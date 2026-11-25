@@ -135,8 +135,16 @@ int mdp5_pipe_release(struct drm_atomic_commit *s, struct mdp5_hw_pipe *hwpipe)
 
 	new_state = &state->hwpipe;
 
-	if (WARN_ON(!new_state->hwpipe_to_plane[hwpipe->idx]))
-		return -EINVAL;
+	/*
+	 * Already released in this commit (seen on ef60 in the shutdown
+	 * disable-all commit with several active planes). Failing here made
+	 * drm_atomic_helper_shutdown() give up, so the panel was never powered
+	 * down in order before reboot. The pipe is free either way.
+	 */
+	if (!new_state->hwpipe_to_plane[hwpipe->idx]) {
+		pr_warn_once("mdp5: %s already released\n", hwpipe->name);
+		return 0;
+	}
 
 	DBG("%s: release from plane %s", hwpipe->name,
 		new_state->hwpipe_to_plane[hwpipe->idx]->name);
