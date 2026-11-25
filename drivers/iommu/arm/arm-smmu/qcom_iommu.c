@@ -521,6 +521,14 @@ static int qcom_iommu_init_domain(struct iommu_domain *domain,
 
 		ctx->sctlr = reg;
 		qcom_iommu_program_ctx(qcom_iommu, ctx);
+		if (qcom_iommu->cfg)
+			dev_info(qcom_iommu->dev,
+				 "ctx%u: sctlr %08x ttbr0 %08x tcr %08x cidr %08x (sec %s)\n",
+				 ctx->asid, iommu_readl(ctx, ARM_SMMU_CB_SCTLR),
+				 iommu_readl(ctx, ARM_SMMU_CB_TTBR0),
+				 iommu_readl(ctx, ARM_SMMU_CB_TCR),
+				 iommu_readl(ctx, ARM_SMMU_CB_CONTEXTIDR),
+				 qcom_iommu->non_secure ? "no" : "tz");
 
 		ctx->domain = domain;
 	}
@@ -1069,6 +1077,18 @@ static int qcom_iommu_device_probe(struct platform_device *pdev)
 			dev_err(dev, "cannot init secure pg table(%d)\n", ret);
 			return ret;
 		}
+	} else if (qcom_iommu->cfg && !qcom_iommu->non_secure) {
+		/*
+		 * MSM8974 vendor kernels hand the secure page-table pool to TZ
+		 * once at boot (msm_iommu_sec_init -> IOMMU_SECURE_PTBL_INIT),
+		 * before any IOMMU_SECURE_CFG, whether or not a secure context
+		 * is used. Do the same for TZ-managed instances so the
+		 * restore_sec_cfg call that routes the stream IDs runs in the
+		 * state the firmware expects.
+		 */
+		ret = qcom_iommu_sec_ptbl_init(dev);
+		if (ret)
+			dev_warn(dev, "secure pg table init failed (%d)\n", ret);
 	}
 
 	platform_set_drvdata(pdev, qcom_iommu);
