@@ -43,7 +43,13 @@
 };
 
 &gpu {
-	iommus = <&gpu_iommu 0>;
+	/*
+	 * Both GFX3D contexts share the GPU page table, as kgsl does on the
+	 * vendor kernel (gfx3d_user SID 0 / gfx3d_priv SID 1): privileged CP
+	 * fetches use the PRIV stream. With only ctx 0 attached, GPU jobs
+	 * locked up (hangcheck, ring drain timeout) after the first few fences.
+	 */
+	iommus = <&gpu_iommu 0>, <&gpu_iommu 1>;
 	status = "okay";
 };
 
