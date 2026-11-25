@@ -1219,16 +1219,6 @@ void security_compute_av_user(u32 ssid,
 	if (ebitmap_get_bit(&policydb->permissive_map, scontext->type))
 		avd->flags |= AVD_FLAGS_PERMISSIVE;
 
-	/*
-	 * ef60 bring-up: while the system is globally permissive, also report the
-	 * decision as permissive to userspace object managers. Android's init
-	 * property service (libselinux AVC) otherwise kept enforcing its checks on
-	 * this kernel and refused even ro.cold_boot_done, hanging boot at
-	 * wait_for_coldboot_done. No effect when enforcing.
-	 */
-	if (IS_ENABLED(CONFIG_SECURITY_SELINUX_DEVELOP) && !enforcing_enabled())
-		avd->flags |= AVD_FLAGS_PERMISSIVE;
-
 	/* neveraudit domain? */
 	if (ebitmap_get_bit(&policydb->neveraudit_map, scontext->type))
 		avd->flags |= AVD_FLAGS_NEVERAUDIT;
