@@ -177,20 +177,31 @@
 	 * the msm8916 "B family" IOMMU, so the upstream qcom_iommu driver can drive it.
 	 * Without it drm/msm bails out with "no IOMMU" and there is no display.
 	 */
+	/*
+	 * 2026-11-26: the generic msm-iommu-v1 path used LPAE page tables, which
+	 * this QSMMU does not walk correctly -> the MDP fetched scrambled pages
+	 * (noise / shuffled blocks on the panel). Use the per-instance MSM8974 MDP
+	 * description from the upstream series "iommu: qcom_iommu: implement
+	 * support for instances on MSM8974": global space at reg, context bank at
+	 * 0xfd930000 (same physical CB as before), ARMv7 short descriptors,
+	 * micro-MMU halt while programming, vendor BFB prefetch values.
+	 */
 	mdp_iommu: iommu@fd928000 {
-		compatible = "qcom,msm8974-iommu", "qcom,msm-iommu-v1";
+		compatible = "qcom,msm8974-mdp-iommu";
+		reg = <0xfd928000 0x2600>;
 		#address-cells = <1>;
 		#size-cells = <1>;
 		#iommu-cells = <1>;
-		ranges = <0 0xfd928000 0xb000>;
+		ranges = <0 0xfd930000 0x1000>;
 		clocks = <&mmcc MDSS_AHB_CLK>, <&mmcc MDSS_AXI_CLK>;
 		clock-names = "iface", "bus";
+		power-domains = <&mmcc MDSS_GDSC>;
 		qcom,iommu-secure-id = <1>;
 
 		/* MDP_0 (non-secure) */
-		iommu-ctx@8000 {
+		iommu-ctx@0 {
 			compatible = "qcom,msm-iommu-v1-ns";
-			reg = <0x8000 0x1000>;
+			reg = <0x0 0x1000>;
 			interrupts = <GIC_SPI 47 IRQ_TYPE_LEVEL_HIGH>;
 		};
 	};
@@ -293,7 +304,7 @@
 };
 
 &mdp {
-	iommus = <&mdp_iommu 8>;
+	iommus = <&mdp_iommu 0>;
 
 	/*
 	 * Stock: mdp_clk_src fmax NOMINAL 240 MHz (v2 override), HIGH 320 MHz, and
