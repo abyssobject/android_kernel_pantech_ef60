@@ -129,8 +129,12 @@ static int qcom_rng_probe(struct platform_device *pdev)
 	return ret;
 }
 
+/*
+ * MSM8974 class PRNG: also expose it as /dev/hwrng (the downstream msm_rng driver did,
+ * and Android's prng_seeder refuses to run without a hwrng).
+ */
 static struct qcom_rng_match_data qcom_prng_match_data = {
-	.hwrng_support = false,
+	.hwrng_support = true,
 };
 
 static struct qcom_rng_match_data qcom_prng_ee_match_data = {

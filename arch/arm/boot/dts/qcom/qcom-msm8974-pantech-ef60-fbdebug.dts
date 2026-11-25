@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ef60 bring-up debug variant: keep the LK continuous-splash framebuffer
+ * (downstream msm8974-mdss.dtsi: mdss_fb_primary memblock 0x03200000 + 0x1e00000)
+ * and print the kernel console on it through simple-framebuffer.
+ * MDSS is disabled so the DRM driver does not reprogram the display.
+ */
+#include "qcom-msm8974-pantech-ef60.dts"
+
+/ {
+	model = "Pantech VEGA Secret UP (IM-A900) fbdebug";
+
+	chosen {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		framebuffer@3200000 {
+			compatible = "simple-framebuffer";
+			reg = <0x03200000 (1080 * 1920 * 3)>;
+			width = <1080>;
+			height = <1920>;
+			stride = <(1080 * 3)>;
+			format = "r8g8b8";
+			status = "okay";
+		};
+	};
+
+	reserved-memory {
+		splash_region: framebuffer@3200000 {
+			reg = <0x03200000 0x01e00000>;
+			no-map;
+		};
+	};
+};
+
+&mdss {
+	status = "disabled";
+};

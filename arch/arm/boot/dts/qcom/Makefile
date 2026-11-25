@@ -46,6 +46,14 @@ dtb-$(CONFIG_ARCH_QCOM) += \
 	qcom-msm8960-sony-huashan.dtb \
 	qcom-msm8974-lge-nexus5-hammerhead.dtb \
 	qcom-msm8974-pantech-ef60.dtb \
+	qcom-msm8974-pantech-ef60-usbcon.dtb \
+	qcom-msm8974-pantech-ef60-fbdebug.dtb \
+	qcom-msm8974-pantech-ef60-usbcon.dtb \
+	qcom-msm8974-pantech-ef60-fbdebug.dtb \
+	qcom-msm8974-pantech-ef60-usbcon.dtb \
+	qcom-msm8974-pantech-ef60-fbdebug.dtb \
+	qcom-msm8974-pantech-ef60-usbcon.dtb \
+	qcom-msm8974-pantech-ef60-fbdebug.dtb \
 	qcom-msm8974-samsung-hlte.dtb \
 	qcom-msm8974-sony-xperia-rhine-amami.dtb \
 	qcom-msm8974-sony-xperia-rhine-honami.dtb \

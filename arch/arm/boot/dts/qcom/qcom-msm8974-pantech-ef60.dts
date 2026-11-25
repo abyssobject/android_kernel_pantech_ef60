@@ -171,6 +171,30 @@
 };
 
 &soc {
+	/*
+	 * MDP IOMMU (downstream msm8974-v2-iommu.dtsi "mdp_iommu": qcom,msm-smmu-v1 @0xfd928000,
+	 * secure-id 1, non-secure context "mdp_0" @0xfd930000 IRQ 47). Programmed through TZ like
+	 * the msm8916 "B family" IOMMU, so the upstream qcom_iommu driver can drive it.
+	 * Without it drm/msm bails out with "no IOMMU" and there is no display.
+	 */
+	mdp_iommu: iommu@fd928000 {
+		compatible = "qcom,msm8974-iommu", "qcom,msm-iommu-v1";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		#iommu-cells = <1>;
+		ranges = <0 0xfd928000 0xb000>;
+		clocks = <&mmcc MDSS_AHB_CLK>, <&mmcc MDSS_AXI_CLK>;
+		clock-names = "iface", "bus";
+		qcom,iommu-secure-id = <1>;
+
+		/* MDP_0 (non-secure) */
+		iommu-ctx@8000 {
+			compatible = "qcom,msm-iommu-v1-ns";
+			reg = <0x8000 0x1000>;
+			interrupts = <GIC_SPI 47 IRQ_TYPE_LEVEL_HIGH>;
+		};
+	};
+
 	/* BLSP1 QUP5 (downstream i2c@f9927000): MAX17058 fuel gauge */
 	blsp1_i2c5: i2c@f9927000 {
 		status = "okay";
@@ -255,6 +279,10 @@
 
 &mdss {
 	status = "okay";
+};
+
+&mdp {
+	iommus = <&mdp_iommu 8>;
 };
 
 &mdss_dsi0 {
