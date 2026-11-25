@@ -282,9 +282,11 @@
 
 	/*
 	 * The MMSS NoC clock stayed at 100 MHz (the interconnect provider scales
-	 * mmss_s0_axi, which cannot change its parent's rate), far too slow for a
-	 * 1080x1920@60 XRGB scanout: INTF1 underflowed and the panel only showed the
-	 * blue underflow colour. Run the MMSS AXI root at the 291.75 MHz step.
+	 * mmss_s0_axi, which cannot change its parent's rate) and INTF1 underflowed.
+	 * Stock (clock-8974.c, v2 override): axi_clk_src fmax LOW 150 MHz /
+	 * NOMINAL 291.75 MHz / HIGH 466.8 MHz, rate chosen by msm_bus from the MDP
+	 * request (ib 6.4 GB/s / 16-byte bus). 291.75 MHz is the stock NOMINAL
+	 * limit; the matching CX NOMINAL vote is placed on &mdp below.
 	 */
 	assigned-clocks = <&mmcc MMSS_AXI_CLK_SRC>;
 	assigned-clock-rates = <291750000>;
@@ -292,13 +294,31 @@
 
 &mdp {
 	iommus = <&mdp_iommu 8>;
+
+	/*
+	 * Stock: mdp_clk_src fmax NOMINAL 240 MHz (v2 override), HIGH 320 MHz, and
+	 * the clock framework votes the VDD_DIG (CX) corner for the rate in use.
+	 * Mainline fixes MDP at 320 MHz without any CX vote. Cap MDP at the stock
+	 * NOMINAL limit (1080x1920@60 needs ~180 MHz incl. the 1.25 clock factor)
+	 * and vote CX NOMINAL while the MDP is powered.
+	 */
+	qcom,max-clk-rate = <240000000>;
+	power-domains = <&rpmpd MSM8974_VDDCX>;
+	required-opps = <&rpmpd_opp_nom>;
 };
 
 &mdss_dsi0 {
 	status = "okay";
 
+	/*
+	 * Stock (dsi-panel-r63311-1080p-video-ef60.dtsi, mdss_dsi0): only
+	 * vddio = L12 1.8 V and vdda = L2 1.2 V. The reference 'vdd' (L22 3.0 V)
+	 * is not used on EF60 (Pantech commented it out in msm8974-mdss.dtsi).
+	 * LVS3 is the camera sensor digital supply on EF60
+	 * (msm8974-camera-sensor-ef60.dtsi: cam_vdig-supply) and must not be held
+	 * on by the DSI; 'vdd' is left unconnected (dummy) as on stock.
+	 */
 	vdda-supply = <&pm8941_l2>;
-	vdd-supply = <&pm8941_lvs3>;
 	vddio-supply = <&pm8941_l12>;
 
 	panel: panel@0 {
@@ -641,11 +661,29 @@
 		bias-disable;
 	};
 
+	/* stock board-8974-gpiomux.c, CONFIG_F_SKYDISP_EF60_SS block */
 	panel_pin: panel-state {
-		pins = "gpio13", "gpio57";
-		function = "gpio";
-		drive-strength = <8>;
-		bias-disable;
+		reset-pins {
+			pins = "gpio13";		/* lcd_rst_active_cfg: 8 mA, no pull */
+			function = "gpio";
+			drive-strength = <8>;
+			bias-disable;
+		};
+
+		bl-en-pins {
+			pins = "gpio57";		/* lcd_bl_en_active_cfg: 2 mA, no pull */
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		power-pins {
+			/* 34 lcd_vcip_en, 14 lcd_vddio_en: 2 mA, no pull; 69 vddio switch */
+			pins = "gpio34", "gpio14", "gpio69";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
 	};
 
 	wcnss_pin_a: wcnss-pin-active-state {

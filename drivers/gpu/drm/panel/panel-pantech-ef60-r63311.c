@@ -24,13 +24,20 @@
 #include <drm/drm_panel.h>
 #include <drm/drm_probe_helper.h>
 
-#define EF60_BL_MAX	255
+/*
+ * Stock (dsi-panel-r63311-1080p-video-ef60.dtsi): qcom,mdss-dsi-bl-max-level = <216>,
+ * bl-min-level = <1>, brightness sent as DCS long write 51 00 <level>.
+ * Never allow a duty cycle above the stock maximum.
+ */
+#define EF60_BL_MAX	216
 #define EF60_BL_DEFAULT	0x6e	/* value of the downstream on-sequence */
 
+/* index order is the stock power-on order (mdss_dsi.c / mdss_dsi_panel.c, EF60) */
+enum { EF60_VDDIO_SW, EF60_VDDIO, EF60_VCI };
 static const char * const ef60_supply_names[] = {
-	"vci",		/* GPIO 34: lcd_vcip_ext_reg */
-	"vddio-sw",	/* GPIO 69: lcd_vddio_ext_reg_switch */
-	"vddio",	/* GPIO 14: lcd_vddio_reg */
+	[EF60_VDDIO_SW]	= "vddio-sw",	/* GPIO 69: lcd_vddio_ext_reg_switch */
+	[EF60_VDDIO]	= "vddio",	/* GPIO 14: lcd_vddio_reg */
+	[EF60_VCI]	= "vci",	/* GPIO 34: lcd_vcip_ext_reg */
 };
 
 struct ef60_r63311 {
@@ -40,6 +47,7 @@ struct ef60_r63311 {
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *bl_en_gpio;
 	bool splash_on;		/* LK left the panel initialised and lit */
+	bool powered;		/* panel supplies on and initialised */
 };
 
 static inline struct ef60_r63311 *to_ef60(struct drm_panel *panel)
@@ -88,14 +96,6 @@ static int ef60_on(struct ef60_r63311 *ctx)
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 120);
 
-	/* bring-up: did the panel really take the sequence? (bit2 display on, bit4 sleep out) */
-	if (!dsi_ctx.accum_err) {
-		u8 mode = 0;
-		int r = mipi_dsi_dcs_get_power_mode(ctx->dsi, &mode);
-
-		dev_info(&ctx->dsi->dev, "ef60 panel: power mode read ret=%d mode=0x%02x\n", r, mode);
-	}
-
 	return dsi_ctx.accum_err;
 }
 
@@ -111,14 +111,6 @@ static void ef60_off(struct ef60_r63311 *ctx)
 	mipi_dsi_msleep(&dsi_ctx, 80);
 }
 
-/*
- * bring-up diagnostic: keep the panel exactly as the bootloader (LK splash) left
- * it -- no reset, no re-init -- to tell an init sequence problem from a video
- * stream problem. Enable with panel_pantech_ef60_r63311.handoff=1.
- */
-static bool handoff;
-module_param(handoff, bool, 0444);
-
 static int ef60_prepare(struct drm_panel *panel)
 {
 	struct ef60_r63311 *ctx = to_ef60(panel);
@@ -126,61 +118,74 @@ static int ef60_prepare(struct drm_panel *panel)
 	int ret;
 
 	/*
-	 * Continuous splash: the LK bootloader leaves the panel initialised and lit.
-	 * Re-running reset + the on-sequence from Linux leaves it dark (backlight off),
-	 * so on the first enable keep the bootloader state. Later enables (after a
-	 * panel power-off) still run the full sequence.
+	 * Continuous splash, as the stock kernel (msm8974-ef62l.dtsi:
+	 * qcom,cont-splash-enabled): the LK bootloader leaves the panel initialised
+	 * and lit, so the first enable keeps that state instead of resetting and
+	 * re-initialising it. Later enables (after a panel power-off) run the full
+	 * stock sequence.
 	 */
-	if (handoff || ctx->splash_on) {
+	if (ctx->splash_on) {
 		ctx->splash_on = false;
 		ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
 		if (ret)
 			return ret;
 		gpiod_direction_output(ctx->bl_en_gpio, 1);
+		ctx->powered = true;
 		dev_info(dev, "ef60 panel: keeping the bootloader (splash) panel state\n");
 		return 0;
 	}
 
-	/* GPIOs were requested AS-IS for the splash handoff: make them outputs */
+	/* GPIOs were requested AS-IS for the splash handoff: make them outputs.
+	 * Panel held in reset (physical low) and backlight off while powering up. */
 	gpiod_direction_output(ctx->bl_en_gpio, 0);
 	gpiod_direction_output(ctx->reset_gpio, 1);
 
-	/* vci -> vddio switch -> 50 ms -> vddio -> 10 ms (mdss_dsi.c) */
-	ret = regulator_enable(ctx->supplies[0].consumer);
+	/*
+	 * Stock EF60 power-on (mdss_dsi_panel_power_on + mdss_dsi_panel_reset):
+	 *   vddio switch (69) -> 50 ms -> vddio (14) -> 10 ms
+	 *   -> vcip (34) -> 5 ms -> 20 ms -> reset released -> 10 ms
+	 * (logic supply first, analog VCI last). The vendor qcom,mdss-dsi-reset-sequence
+	 * property is not used by the EF60 code path: there is no extra reset pulse.
+	 */
+	ret = regulator_enable(ctx->supplies[EF60_VDDIO_SW].consumer);
 	if (ret)
 		return ret;
-	ret = regulator_enable(ctx->supplies[1].consumer);
-	if (ret)
-		goto err_vci;
 	msleep(50);
-	ret = regulator_enable(ctx->supplies[2].consumer);
+	ret = regulator_enable(ctx->supplies[EF60_VDDIO].consumer);
 	if (ret)
 		goto err_sw;
-	usleep_range(10000, 11000);
-
-	/* qcom,mdss-dsi-reset-sequence = <1 20>, <0 20>, <1 20> */
-	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+	msleep(10);
+	ret = regulator_enable(ctx->supplies[EF60_VCI].consumer);
+	if (ret)
+		goto err_vddio;
+	msleep(5);
 	msleep(20);
-	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-	msleep(20);
-	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-	msleep(20);
+	gpiod_set_value_cansleep(ctx->reset_gpio, 0);	/* release reset */
+	msleep(10);
 
 	ret = ef60_on(ctx);
 	if (ret < 0) {
 		dev_err(dev, "Failed to initialize panel: %d\n", ret);
-		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-		regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
-		return ret;
+		goto err_reset;
 	}
 
+	/* stock: BL_EN is driven high on the first non-zero brightness; the
+	 * brightness is non-zero here (on-sequence sets 51 00 6e) */
 	gpiod_set_value_cansleep(ctx->bl_en_gpio, 1);
+	ctx->powered = true;
 	return 0;
 
+err_reset:
+	/* same order as the stock power-off below */
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	msleep(5);
+	regulator_disable(ctx->supplies[EF60_VCI].consumer);
+	msleep(100);
+err_vddio:
+	regulator_disable(ctx->supplies[EF60_VDDIO].consumer);
+	msleep(50);
 err_sw:
-	regulator_disable(ctx->supplies[1].consumer);
-err_vci:
-	regulator_disable(ctx->supplies[0].consumer);
+	regulator_disable(ctx->supplies[EF60_VDDIO_SW].consumer);
 	return ret;
 }
 
@@ -188,15 +193,23 @@ static int ef60_unprepare(struct drm_panel *panel)
 {
 	struct ef60_r63311 *ctx = to_ef60(panel);
 
+	ctx->powered = false;
 	gpiod_direction_output(ctx->bl_en_gpio, 0);
 	ef60_off(ctx);
-	gpiod_direction_output(ctx->reset_gpio, 1);
 
-	/* vddio -> 50 ms -> vddio switch -> vci */
-	regulator_disable(ctx->supplies[2].consumer);
+	/*
+	 * Stock EF60 power-off (mdss_dsi_panel_reset(0) + mdss_dsi_panel_power_on(0)):
+	 *   reset asserted -> 5 ms -> vcip off -> 100 ms
+	 *   -> vddio off -> 50 ms -> vddio switch off
+	 * (analog VCI removed first, logic supply last).
+	 */
+	gpiod_direction_output(ctx->reset_gpio, 1);
+	msleep(5);
+	regulator_disable(ctx->supplies[EF60_VCI].consumer);
+	msleep(100);
+	regulator_disable(ctx->supplies[EF60_VDDIO].consumer);
 	msleep(50);
-	regulator_disable(ctx->supplies[1].consumer);
-	regulator_disable(ctx->supplies[0].consumer);
+	regulator_disable(ctx->supplies[EF60_VDDIO_SW].consumer);
 	return 0;
 }
 
@@ -228,8 +241,22 @@ static const struct drm_panel_funcs ef60_panel_funcs = {
 static int ef60_bl_update_status(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
+	struct ef60_r63311 *ctx = mipi_dsi_get_drvdata(dsi);
 	u16 brightness = backlight_get_brightness(bl);
 	int ret;
+
+	/* stock: never above bl-max-level, never below bl-min-level unless off */
+	brightness = min_t(u16, brightness, EF60_BL_MAX);
+
+	/* stock: no backlight command while the panel is off (panel_power_on check) */
+	if (!ctx || !ctx->powered)
+		return 0;
+
+	/* stock: level 0 -> BL_EN low; first non-zero level -> BL_EN high */
+	if (ctx->bl_en_gpio)
+		gpiod_set_value_cansleep(ctx->bl_en_gpio, brightness ? 1 : 0);
+	if (!brightness)
+		return 0;
 
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);

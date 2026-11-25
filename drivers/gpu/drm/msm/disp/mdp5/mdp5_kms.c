@@ -736,7 +736,21 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
 	mdp5_kms->caps = config->hw->mdp.caps;
 
 	/* TODO: compute core clock rate at runtime */
-	clk_set_rate(mdp5_kms->core_clk, config->hw->max_clk);
+	{
+		unsigned long max_clk = config->hw->max_clk;
+		u32 dt_max;
+
+		/*
+		 * Boards may cap the core clock to the limit of the voltage corner
+		 * they vote for (e.g. msm8974 vendor fmax NOMINAL 240 MHz).
+		 */
+		if (!of_property_read_u32(pdev->dev.of_node, "qcom,max-clk-rate", &dt_max) &&
+		    dt_max && dt_max < max_clk) {
+			DRM_DEV_INFO(&pdev->dev, "core clock capped to %u Hz by DT\n", dt_max);
+			max_clk = dt_max;
+		}
+		clk_set_rate(mdp5_kms->core_clk, max_clk);
+	}
 
 	/*
 	 * Some chipsets have a Shared Memory Pool (SMP), while others
