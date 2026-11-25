@@ -418,7 +418,13 @@
 	mss-supply = <&pm8841_s3>;
 	mx-supply = <&pm8841_s1>;
 	pll-supply = <&pm8941_l12>;
-	status = "okay";
+	/*
+	 * Disabled until a combined mba.mbn exists: the stock modem partition
+	 * only has split mba.mdt/b00, every start crash-loops in rproc recovery
+	 * (~70% CPU, firmware reloads) and something still triggers a start even
+	 * when init skips it. ADSP and WCNSS are unaffected.
+	 */
+	status = "disabled";
 };
 
 &rpm_requests {
