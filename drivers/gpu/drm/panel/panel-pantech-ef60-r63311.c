@@ -324,8 +324,15 @@ static int ef60_probe(struct mipi_dsi_device *dsi)
 	/*
 	 * Downstream: qcom,mdss-dsi-traffic-mode = "non_burst_sync_event", so no
 	 * MIPI_DSI_MODE_VIDEO_SYNC_PULSE (that selects non-burst sync *pulse*).
+	 * Link-layer bits copied from the stock dsi-panel-r63311-1080p-video-ef60
+	 * node as mdss_dsi_host_init() programs them:
+	 *  - qcom,mdss-dsi-h-sync-pulse = <1>   -> VID_CFG0 PULSE_MODE_HSA_HE
+	 *  - no qcom,mdss-dsi-tx-eot-append     -> EOT_PACKET_CTRL = 0
+	 *  - no qcom,mdss-dsi-force-clock-lane-hs -> CLKLN_HS_FORCE_REQUEST clear
 	 */
-	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_LPM;
+	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_LPM |
+			  MIPI_DSI_MODE_VIDEO_HSE | MIPI_DSI_MODE_NO_EOT_PACKET |
+			  MIPI_DSI_CLOCK_NON_CONTINUOUS;
 
 	ctx->panel.prepare_prev_first = true;
 

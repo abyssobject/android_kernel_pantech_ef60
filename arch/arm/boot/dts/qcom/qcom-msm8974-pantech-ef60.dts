@@ -361,6 +361,16 @@
 &mdss_dsi0_phy {
 	status = "okay";
 	vddio-supply = <&pm8941_l12>;
+
+	/*
+	 * Stock dsi-panel-r63311-1080p-video-ef60.dtsi programs a fixed table
+	 * instead of computed values (LK uses the same one):
+	 * qcom,mdss-dsi-panel-timings = [b0 23 1b 00 94 93 1e 25 15 03 04 00],
+	 * qcom,mdss-dsi-t-clk-pre = <0x36>, qcom,mdss-dsi-t-clk-post = <0x1e>.
+	 */
+	pantech,dsi-phy-timings = /bits/ 8 <0xb0 0x23 0x1b 0x00 0x94 0x93
+					    0x1e 0x25 0x15 0x03 0x04 0x00>;
+	pantech,dsi-clk-pre-post = /bits/ 8 <0x36 0x1e>;
 };
 
 &pm8941_gpios {

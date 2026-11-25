@@ -6,6 +6,7 @@
 #include <dt-bindings/clock/qcom,dsi-phy-28nm.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/of.h>
 
 #include "dsi_phy.h"
 #include "dsi.xml.h"
@@ -794,6 +795,49 @@ static void dsi_28nm_phy_regulator_ctrl(struct msm_dsi_phy *phy, bool enable)
 		dsi_28nm_phy_regulator_enable_dcdc(phy);
 }
 
+/*
+ * Some vendor kernels (and their bootloaders) never compute the D-PHY timings:
+ * they program a fixed table, qcom,mdss-dsi-panel-timings (TIMING_CTRL_0..11)
+ * plus qcom,mdss-dsi-t-clk-pre/post.  A board can pass the same values here so
+ * the link runs exactly as on the vendor kernel.  The table is only used when
+ * its turnaround bytes match what this driver programs anyway (ta_go 3,
+ * ta_sure 0, ta_get 4, trig3 0), so a malformed property is ignored.
+ */
+static void dsi_28nm_phy_apply_fixed_timing(struct msm_dsi_phy *phy,
+					    struct msm_dsi_dphy_timing *timing)
+{
+	struct device_node *np = phy->pdev->dev.of_node;
+	u8 t[12], cp[2];
+
+	if (of_property_read_u8_array(np, "pantech,dsi-phy-timings", t, ARRAY_SIZE(t)))
+		return;
+	if (t[9] != 0x03 || t[10] != 0x04 || t[11] != 0x00 || (t[3] & ~0x1)) {
+		dev_warn(&phy->pdev->dev, "fixed D-PHY timing table rejected\n");
+		return;
+	}
+
+	timing->clk_zero = t[0] | ((t[3] & 0x1) << 8);
+	timing->clk_trail = t[1];
+	timing->clk_prepare = t[2];
+	timing->hs_exit = t[4];
+	timing->hs_zero = t[5];
+	timing->hs_prepare = t[6];
+	timing->hs_trail = t[7];
+	timing->hs_rqst = t[8];
+
+	if (!of_property_read_u8_array(np, "pantech,dsi-clk-pre-post", cp, ARRAY_SIZE(cp)) &&
+	    cp[0] <= 0x3f && cp[1] <= 0x3f) {
+		timing->shared_timings.clk_pre = cp[0];
+		timing->shared_timings.clk_post = cp[1];
+		timing->shared_timings.clk_pre_inc_by_2 = false;
+	}
+
+	dev_info_once(&phy->pdev->dev,
+		      "fixed D-PHY timings %*ph, clk pre/post %u/%u\n",
+		      (int)ARRAY_SIZE(t), t, timing->shared_timings.clk_pre,
+		      timing->shared_timings.clk_post);
+}
+
 static int dsi_28nm_phy_enable(struct msm_dsi_phy *phy,
 				struct msm_dsi_phy_clk_request *clk_req)
 {
@@ -810,6 +854,8 @@ static int dsi_28nm_phy_enable(struct msm_dsi_phy *phy,
 			      __func__);
 		return -EINVAL;
 	}
+
+	dsi_28nm_phy_apply_fixed_timing(phy, timing);
 
 	writel(0xff, base + REG_DSI_28nm_PHY_STRENGTH_0);
 
