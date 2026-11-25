@@ -1848,10 +1848,21 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 
 	/* Check for size mismatch of SMMU address space from mapped region */
 	size = 1 << (FIELD_GET(ARM_SMMU_ID1_NUMPAGENDXB, id) + 1);
-	if (smmu->numpage != 2 * size << smmu->pgshift)
+	if (smmu->numpage != 2 * size << smmu->pgshift) {
 		dev_warn(smmu->dev,
 			"SMMU address space size (0x%x) differs from mapped region size (0x%x)!\n",
 			2 * size << smmu->pgshift, smmu->numpage);
+		/*
+		 * The MSM8974 GPU SMMU reports a 32 KiB address space while its
+		 * context banks really start halfway through the 64 KiB region
+		 * (gfx3d_user at +0x8000 in the vendor tree). Trust the mapping.
+		 */
+		if (of_property_read_bool(smmu->dev->of_node, "qcom,cb-base-from-mapping")) {
+			size = (smmu->numpage / 2) >> smmu->pgshift;
+			dev_notice(smmu->dev, "\tcontext banks at +0x%x (from mapping)\n",
+				   size << smmu->pgshift);
+		}
+	}
 	/* Now properly encode NUMPAGE to subsequently derive SMMU_CB_BASE */
 	smmu->numpage = size;
 

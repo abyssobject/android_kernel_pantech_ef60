@@ -18,6 +18,8 @@
 			     <GIC_SPI 241 IRQ_TYPE_LEVEL_HIGH>,
 			     <GIC_SPI 241 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		/* ID1 claims 32 KiB, but the context banks are at +0x8000 */
+		qcom,cb-base-from-mapping;
 		/*
 		 * Downstream clock-8974.c: iface = oxilicx_ahb, core = oxilicx_axi and
 		 * alt_core = oxili_gfx3d. The first ID register read hard-reset the SoC
