@@ -39,6 +39,7 @@ struct ef60_r63311 {
 	struct regulator_bulk_data supplies[ARRAY_SIZE(ef60_supply_names)];
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *bl_en_gpio;
+	bool splash_on;		/* LK left the panel initialised and lit */
 };
 
 static inline struct ef60_r63311 *to_ef60(struct drm_panel *panel)
@@ -87,6 +88,14 @@ static int ef60_on(struct ef60_r63311 *ctx)
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 120);
 
+	/* bring-up: did the panel really take the sequence? (bit2 display on, bit4 sleep out) */
+	if (!dsi_ctx.accum_err) {
+		u8 mode = 0;
+		int r = mipi_dsi_dcs_get_power_mode(ctx->dsi, &mode);
+
+		dev_info(&ctx->dsi->dev, "ef60 panel: power mode read ret=%d mode=0x%02x\n", r, mode);
+	}
+
 	return dsi_ctx.accum_err;
 }
 
@@ -102,11 +111,39 @@ static void ef60_off(struct ef60_r63311 *ctx)
 	mipi_dsi_msleep(&dsi_ctx, 80);
 }
 
+/*
+ * bring-up diagnostic: keep the panel exactly as the bootloader (LK splash) left
+ * it -- no reset, no re-init -- to tell an init sequence problem from a video
+ * stream problem. Enable with panel_pantech_ef60_r63311.handoff=1.
+ */
+static bool handoff;
+module_param(handoff, bool, 0444);
+
 static int ef60_prepare(struct drm_panel *panel)
 {
 	struct ef60_r63311 *ctx = to_ef60(panel);
 	struct device *dev = &ctx->dsi->dev;
 	int ret;
+
+	/*
+	 * Continuous splash: the LK bootloader leaves the panel initialised and lit.
+	 * Re-running reset + the on-sequence from Linux leaves it dark (backlight off),
+	 * so on the first enable keep the bootloader state. Later enables (after a
+	 * panel power-off) still run the full sequence.
+	 */
+	if (handoff || ctx->splash_on) {
+		ctx->splash_on = false;
+		ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
+		if (ret)
+			return ret;
+		gpiod_direction_output(ctx->bl_en_gpio, 1);
+		dev_info(dev, "ef60 panel: keeping the bootloader (splash) panel state\n");
+		return 0;
+	}
+
+	/* GPIOs were requested AS-IS for the splash handoff: make them outputs */
+	gpiod_direction_output(ctx->bl_en_gpio, 0);
+	gpiod_direction_output(ctx->reset_gpio, 1);
 
 	/* vci -> vddio switch -> 50 ms -> vddio -> 10 ms (mdss_dsi.c) */
 	ret = regulator_enable(ctx->supplies[0].consumer);
@@ -151,9 +188,9 @@ static int ef60_unprepare(struct drm_panel *panel)
 {
 	struct ef60_r63311 *ctx = to_ef60(panel);
 
-	gpiod_set_value_cansleep(ctx->bl_en_gpio, 0);
+	gpiod_direction_output(ctx->bl_en_gpio, 0);
 	ef60_off(ctx);
-	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	gpiod_direction_output(ctx->reset_gpio, 1);
 
 	/* vddio -> 50 ms -> vddio switch -> vci */
 	regulator_disable(ctx->supplies[2].consumer);
@@ -197,6 +234,9 @@ static int ef60_bl_update_status(struct backlight_device *bl)
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	if (ret < 0)
+		dev_warn_ratelimited(&dsi->dev, "ef60 panel: brightness %u failed: %d\n",
+				     brightness, ret);
 	return ret < 0 ? ret : 0;
 }
 
@@ -234,24 +274,31 @@ static int ef60_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to get regulators\n");
 
-	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	/* leave reset / backlight enable as the bootloader set them (continuous splash) */
+	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_ASIS);
 	if (IS_ERR(ctx->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
 				     "Failed to get reset-gpios\n");
 
-	ctx->bl_en_gpio = devm_gpiod_get_optional(dev, "backlight-enable", GPIOD_OUT_LOW);
+	ctx->bl_en_gpio = devm_gpiod_get_optional(dev, "backlight-enable", GPIOD_ASIS);
 	if (IS_ERR(ctx->bl_en_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->bl_en_gpio),
 				     "Failed to get backlight-enable-gpios\n");
+	/* the bootloader lit the panel (splash) if the backlight enable is high */
+	ctx->splash_on = ctx->bl_en_gpio && gpiod_get_value_cansleep(ctx->bl_en_gpio) > 0 &&
+			 gpiod_get_value_cansleep(ctx->reset_gpio) == 0;
+	dev_info(dev, "ef60 panel: bootloader splash %s\n", ctx->splash_on ? "on" : "off");
 
 	ctx->dsi = dsi;
 	mipi_dsi_set_drvdata(dsi, ctx);
 
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;
-	/* non_burst_sync_event + h-sync-pulse, bllp power modes */
-	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
-			  MIPI_DSI_MODE_LPM;
+	/*
+	 * Downstream: qcom,mdss-dsi-traffic-mode = "non_burst_sync_event", so no
+	 * MIPI_DSI_MODE_VIDEO_SYNC_PULSE (that selects non-burst sync *pulse*).
+	 */
+	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_LPM;
 
 	ctx->panel.prepare_prev_first = true;
 

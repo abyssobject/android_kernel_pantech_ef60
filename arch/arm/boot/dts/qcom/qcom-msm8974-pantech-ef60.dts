@@ -279,6 +279,15 @@
 
 &mdss {
 	status = "okay";
+
+	/*
+	 * The MMSS NoC clock stayed at 100 MHz (the interconnect provider scales
+	 * mmss_s0_axi, which cannot change its parent's rate), far too slow for a
+	 * 1080x1920@60 XRGB scanout: INTF1 underflowed and the panel only showed the
+	 * blue underflow colour. Run the MMSS AXI root at the 291.75 MHz step.
+	 */
+	assigned-clocks = <&mmcc MMSS_AXI_CLK_SRC>;
+	assigned-clock-rates = <291750000>;
 };
 
 &mdp {
