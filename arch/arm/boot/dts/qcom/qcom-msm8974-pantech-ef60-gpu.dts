@@ -1,45 +1,53 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * ef60 experiment: enable the Adreno 330 with its SMMU.
- * Downstream (msm8974-v2-iommu.dtsi "kgsl_iommu"): qcom,msm-smmu-v1 @0xfdb10000 size 0x10000,
- * global IRQ 38, contexts gfx3d_user @0xfdb18000 (SID 0), gfx3d_priv @0xfdb19000 (SID 1),
- * gfx3d_spare @0xfdb1a000 (SID 2), context IRQ 241, no secure id (programmed by the HLOS),
- * i.e. an ARM SMMUv1 with a 32 KiB global space followed by 4 KiB context banks.
+ * ef60 experiment: enable the Adreno 330 behind its IOMMU.
+ *
+ * The GPU QSMMU is not managed by TZ (no secure id), so the OS programs its
+ * global space (stream mapping) itself and uses ARMv7 short-descriptor page
+ * tables. Node layout follows the upstream series "iommu: qcom_iommu:
+ * implement support for instances on MSM8974" (Dmitry Baryshkov, 2026):
+ * reg = global space, ranges = context banks at +0x8000 (GFX3D_USER/PRIV).
+ * oxili_gfx3d is required: reading the SMMU without it hard-resets the SoC.
  */
 #include "qcom-msm8974-pantech-ef60.dts"
 
 &soc {
 	gpu_iommu: iommu@fdb10000 {
-		compatible = "arm,smmu-v1";
-		reg = <0xfdb10000 0x10000>;
-		#global-interrupts = <1>;
-		interrupts = <GIC_SPI 38 IRQ_TYPE_LEVEL_HIGH>,
-			     <GIC_SPI 241 IRQ_TYPE_LEVEL_HIGH>,
-			     <GIC_SPI 241 IRQ_TYPE_LEVEL_HIGH>,
-			     <GIC_SPI 241 IRQ_TYPE_LEVEL_HIGH>;
+		compatible = "qcom,msm8974-gpu-iommu";
+		reg = <0xfdb10000 0x2600>;
+		#address-cells = <1>;
+		#size-cells = <1>;
 		#iommu-cells = <1>;
-		/* ID1 claims 32 KiB, but the context banks are at +0x8000 */
-		qcom,cb-base-from-mapping;
-		/*
-		 * Downstream clock-8974.c: iface = oxilicx_ahb, core = oxilicx_axi and
-		 * alt_core = oxili_gfx3d. The first ID register read hard-reset the SoC
-		 * when only AHB/AXI were on, so the GFX3D core clock is required too.
-		 */
-		clocks = <&mmcc OXILICX_AHB_CLK>, <&mmcc OXILICX_AXI_CLK>,
-			 <&mmcc OXILI_GFX3D_CLK>;
-		clock-names = "iface", "bus", "core";
-		assigned-clocks = <&mmcc OXILI_GFX3D_CLK>;
-		assigned-clock-rates = <200000000>;
-		power-domains = <&mmcc OXILICX_GDSC>;
-	};
-};
+		ranges = <0 0xfdb18000 0x2000>;
 
-/* keep a torn last ramoops record readable while debugging hard resets */
-&{/reserved-memory/ramoops@3e8e0000} {
-	ecc-size = <0>;
+		clocks = <&mmcc OXILICX_AHB_CLK>,
+			 <&mmcc OXILICX_AXI_CLK>,
+			 <&mmcc OXILI_GFX3D_CLK>;
+		clock-names = "iface", "bus", "tbu";
+		power-domains = <&mmcc OXILICX_GDSC>;
+
+		/* GFX3D_USER */
+		iommu-ctx@0 {
+			compatible = "qcom,msm-iommu-v1-ns";
+			reg = <0x0 0x1000>;
+			interrupts = <GIC_SPI 241 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		/* GFX3D_PRIV */
+		iommu-ctx@1000 {
+			compatible = "qcom,msm-iommu-v1-ns";
+			reg = <0x1000 0x1000>;
+			interrupts = <GIC_SPI 241 IRQ_TYPE_LEVEL_HIGH>;
+		};
+	};
 };
 
 &gpu {
 	iommus = <&gpu_iommu 0>;
 	status = "okay";
+};
+
+/* keep a torn last ramoops record readable while debugging hard resets */
+&{/reserved-memory/ramoops@3e8e0000} {
+	ecc-size = <0>;
 };
