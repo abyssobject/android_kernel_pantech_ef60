@@ -661,8 +661,12 @@
 
 	phys = <&usb_hs1_phy>;
 	phy-select = <&tcsr 0xb000 0>;
-	extcon = <&smbb>, <&usb_id>;
-	vbus-supply = <&chg_otg>;
+	/*
+	 * Bring-up: peripheral only. VBUS/ID come from the pm8941 SMBB extcon, which does not
+	 * report a cable on this board (external SMB349 charger), so in OTG mode the device
+	 * controller never starts and ADB cannot enumerate. Host/OTG can return later.
+	 */
+	dr_mode = "peripheral";
 
 	hnp-disable;
 	srp-disable;
