@@ -47,6 +47,25 @@
 	status = "okay";
 };
 
+/*
+ * VDD_GFX (pm8841 S4) feeds the OXILI GX GDSC. The vendor kernel makes it the
+ * GDSC's parent supply (msm8974.dtsi gdsc_oxili_gx parent-supply =
+ * pm8841_s4_corner); mainline has no consumer for it, so the regulator core
+ * may switch it off as unused and the GPU then hangs the bus. Keep it on;
+ * the voltage range stays the stock 815-900 mV (no voltage is set here).
+ */
+&pm8841_s4 {
+	regulator-always-on;
+};
+
+/*
+ * Conservative bring-up: cap the GPU at the stock low level (200 MHz, SVS
+ * corner on the vendor kernel) until GX voltage scaling exists in mainline.
+ */
+&gpu_opp_table {
+	/delete-node/ opp-320000000;
+};
+
 /* keep a torn last ramoops record readable while debugging hard resets */
 &{/reserved-memory/ramoops@3e8e0000} {
 	ecc-size = <0>;
