@@ -48,6 +48,7 @@ struct ef60_r63311 {
 	struct gpio_desc *bl_en_gpio;
 	bool splash_on;		/* LK left the panel initialised and lit */
 	bool powered;		/* panel supplies on and initialised */
+	bool off_sent;		/* display-off/sleep-in already sent in disable() */
 };
 
 static inline struct ef60_r63311 *to_ef60(struct drm_panel *panel)
@@ -200,13 +201,37 @@ err_sw:
 	return ret;
 }
 
+/*
+ * Display-off / sleep-in go out in HS mode (stock off-command-state = hs),
+ * which the DSI host can only do while the video stream is still running.
+ * Sent from unprepare(), after the host had stopped the stream, they timed
+ * out ("wait for video done timed out", SET_DISPLAY_OFF failed: -110) and the
+ * panel lost its supplies without ever being put to sleep. disable() runs
+ * before the host stops the video, as the stock driver sends its off commands
+ * (MDSS_EVENT_BLANK) before the timing engine is turned off.
+ */
+static int ef60_disable(struct drm_panel *panel)
+{
+	struct ef60_r63311 *ctx = to_ef60(panel);
+
+	if (!ctx->powered || ctx->off_sent)
+		return 0;
+	if (ctx->bl_en_gpio)
+		gpiod_set_value_cansleep(ctx->bl_en_gpio, 0);
+	ef60_off(ctx);
+	ctx->off_sent = true;
+	return 0;
+}
+
 static int ef60_unprepare(struct drm_panel *panel)
 {
 	struct ef60_r63311 *ctx = to_ef60(panel);
 
 	ctx->powered = false;
 	gpiod_direction_output(ctx->bl_en_gpio, 0);
-	ef60_off(ctx);
+	if (!ctx->off_sent)
+		ef60_off(ctx);
+	ctx->off_sent = false;
 
 	/*
 	 * Stock EF60 power-off (mdss_dsi_panel_reset(0) + mdss_dsi_panel_power_on(0)):
@@ -245,6 +270,7 @@ static int ef60_get_modes(struct drm_panel *panel, struct drm_connector *connect
 
 static const struct drm_panel_funcs ef60_panel_funcs = {
 	.prepare = ef60_prepare,
+	.disable = ef60_disable,
 	.unprepare = ef60_unprepare,
 	.get_modes = ef60_get_modes,
 };

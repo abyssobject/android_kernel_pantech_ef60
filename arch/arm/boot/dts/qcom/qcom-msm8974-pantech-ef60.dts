@@ -223,6 +223,8 @@
 		fuel-gauge@36 {
 			compatible = "maxim,max17058";
 			reg = <0x36>;
+			/* stock max17058_battery_pantech.c: soc = raw / 512 */
+			maxim,double-soc;
 		};
 	};
 
