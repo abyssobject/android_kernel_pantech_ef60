@@ -250,14 +250,21 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 			/* TODO(verify): channel -> colour mapping, touch-key backlight = ch 4,5 */
+			/*
+			 * leds-lp55xx-common requires "color" on every channel
+			 * (probe failed with -EINVAL without it). 0 =
+			 * LED_COLOR_ID_WHITE; the LEDs stay off until used.
+			 */
 			led@4 {
 				reg = <4>;
+				color = <0>;
 				chan-name = "button-backlight-0";
 				led-cur = /bits/ 8 <40>;
 				max-cur = /bits/ 8 <250>;
 			};
 			led@5 {
 				reg = <5>;
+				color = <0>;
 				chan-name = "button-backlight-1";
 				led-cur = /bits/ 8 <40>;
 				max-cur = /bits/ 8 <250>;
