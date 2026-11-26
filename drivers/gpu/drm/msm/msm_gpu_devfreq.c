@@ -97,7 +97,16 @@ static int msm_devfreq_get_dev_status(struct device *dev,
 	}
 
 	busy_cycles = gpu->funcs->gpu_busy(gpu, &sample_rate);
-	busy_time = busy_cycles - df->busy_cycles;
+	/*
+	 * The busy counter restarts from zero when the GPU is reset
+	 * (recovery, power collapse on targets that do not restore it).
+	 * A counter that went backwards is a restart, not ~2^64 busy cycles:
+	 * on 32-bit that used to trip the WARN below on every sample.
+	 */
+	if (busy_cycles < df->busy_cycles)
+		busy_time = 0;
+	else
+		busy_time = busy_cycles - df->busy_cycles;
 	df->busy_cycles = busy_cycles;
 
 	mutex_unlock(&df->lock);
