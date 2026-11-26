@@ -20,6 +20,20 @@
 
 /* set once the "ef60-cx-vote" node holds CX at NORMAL or above (read by ef60-krait-cpufreq) */
 bool ef60_cx_nominal_voted;
+static struct device *ef60_cx_dev;
+
+/*
+ * CX corner for the Krait clocks, called by ef60-krait-cpufreq: 4 = NORMAL,
+ * 6 = SUPER_TURBO (stock hfpll_fmax[] / qcom,l2-fmax). Never below NORMAL.
+ */
+int ef60_cx_vote_level(unsigned int level)
+{
+	if (!ef60_cx_dev)
+		return -ENODEV;
+	if (level < 4 || level > 6)
+		return -EINVAL;
+	return dev_pm_genpd_set_performance_state(ef60_cx_dev, level);
+}
 
 static int ef60_gx_vote_probe(struct platform_device *pdev)
 {
@@ -49,8 +63,10 @@ static int ef60_gx_vote_probe(struct platform_device *pdev)
 	if (of_node_name_eq(dev->of_node, "ef60-cx-vote")) {
 		/* CX for the Krait HFPLLs: stock needs NORMAL (level 4) above 998.4 MHz */
 		dev_info(dev, "ef60: VDD_CX corner vote on, level %u (ret %d)\n", level, ret);
-		if (!ret && level >= 4)
+		if (!ret && level >= 4) {
+			ef60_cx_dev = dev;
 			WRITE_ONCE(ef60_cx_nominal_voted, true);
+		}
 		return 0;
 	}
 	dev_info(dev, "ef60: VDD_GFX corner vote on, level %u (ret %d)\n", level, ret);

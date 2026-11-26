@@ -22,6 +22,10 @@
  *  volt=1    write the CPU rail. Without it a step is only offered when the
  *            voltage the boot loader left already covers its stock requirement.
  *  max_khz   highest step to offer.
+ *  cx_turbo=1 request CX SUPER_TURBO when the stock tables want it (L2 above
+ *            1113.6 MHz, CPU above 1996.8 MHz); without it the L2 clock stops
+ *            at 1036.8 MHz and the CPUs at 1958.4 MHz.
+ * The L2 clock follows the fastest CPU with the stock table value.
  * The rail is never set below the boot voltage and never above the highest
  * value of the stock table for the offered steps.
  */
@@ -112,6 +116,8 @@ static bool enable;
 module_param(enable, bool, 0444);
 static bool volt;
 module_param(volt, bool, 0444);
+static bool cx_turbo;
+module_param(cx_turbo, bool, 0444);
 static unsigned int max_khz = 960000;
 module_param(max_khz, uint, 0444);
 static unsigned int start_ms = 12000;
@@ -124,38 +130,40 @@ static const phys_addr_t hfpll_phys[NR_KRAIT] = {
 	0xf908a000, 0xf909a000, 0xf90aa000, 0xf90ba000,
 };
 
-/* stock qcom,speed1-pvs1-bin-v0 rows that run from the HFPLL directly */
+/*
+ * The steps the stock cpufreq driver uses (qcom,msm-cpufreq qcom,cpufreq-table:
+ * CPU kHz, L2 kHz) that run from an HFPLL directly, with the voltage of the
+ * same frequency in qcom,speed1-pvs1-bin-v0.
+ */
 static const struct {
 	unsigned int khz;
 	unsigned int uv;	/* table value, without the +25 mV */
+	unsigned int l2_khz;
 } stock_tbl[] = {
-	{  576000,  775000 },
-	{  652800,  785000 },
-	{  729600,  795000 },
-	{  806400,  805000 },
-	{  883200,  815000 },
-	{  960000,  825000 },
-	{ 1036800,  835000 },
-	{ 1113600,  850000 },
-	{ 1190400,  860000 },
-	{ 1267200,  870000 },
-	{ 1344000,  885000 },
-	{ 1420800,  895000 },
-	{ 1497600,  905000 },
-	{ 1574400,  920000 },
-	{ 1651200,  935000 },
-	{ 1728000,  950000 },
-	{ 1804800,  965000 },
-	{ 1881600,  980000 },
-	{ 1958400,  995000 },
-	{ 2035200, 1005000 },
-	{ 2112000, 1020000 },
-	{ 2188800, 1035000 },
-	{ 2265600, 1050000 },
+	{  729600,  795000,  576000 },
+	{  883200,  815000,  576000 },
+	{  960000,  825000,  960000 },
+	{ 1036800,  835000, 1036800 },
+	{ 1190400,  860000, 1036800 },
+	{ 1267200,  870000, 1267200 },
+	{ 1497600,  905000, 1497600 },
+	{ 1574400,  920000, 1574400 },
+	{ 1728000,  950000, 1651200 },
+	{ 1958400,  995000, 1728000 },
+	{ 2265600, 1050000, 1728000 },
 };
 #define STOCK_UV_ADD		25000
+/* stock qcom,l2-fmax: 1113.6 MHz at CX NORMAL, 1804.8 MHz at CX SUPER_TURBO */
+#define L2_NORMAL_MAX_KHZ	1113600
+#define L2_NORMAL_CAP_KHZ	1036800	/* highest stock L2 step below that */
+#define CX_NORMAL		4
+#define CX_SUPER_TURBO		6
 
 static void __iomem *hfpll[NR_KRAIT];
+static void __iomem *hfpll_l2;
+static unsigned int l2_cur_khz;
+static unsigned int cx_level = CX_NORMAL;
+static bool cx_turbo_ok;
 static void __iomem *saw;
 static struct regmap *pmic_map;
 static unsigned int cur_khz[NR_KRAIT];
@@ -185,15 +193,19 @@ static unsigned int ef60_uv_for(unsigned int khz)
 	return 0;
 }
 
+/* cpu < 0: the L2 mux, which has no LPL copy */
 static void ef60_mux_set(int cpu, int shift, u32 sel)
 {
-	u32 v = krait_get_l2_indirect_reg(MUX_REG(cpu));
+	u32 reg = cpu < 0 ? L2_MUX_REG : MUX_REG(cpu);
+	u32 v = krait_get_l2_indirect_reg(reg);
 
 	v &= ~(0x3 << shift);
 	v |= sel << shift;
-	v &= ~(0x3 << (shift + LPL_SHIFT));
-	v |= sel << (shift + LPL_SHIFT);
-	krait_set_l2_indirect_reg(MUX_REG(cpu), v);
+	if (cpu >= 0) {
+		v &= ~(0x3 << (shift + LPL_SHIFT));
+		v |= sel << (shift + LPL_SHIFT);
+	}
+	krait_set_l2_indirect_reg(reg, v);
 	/* stock: wait for the switch to complete */
 	mb();
 	udelay(1);
@@ -209,9 +221,10 @@ static unsigned int ef60_read_khz(int cpu)
 	return 0;
 }
 
+/* cpu < 0: the L2 clock */
 static int ef60_set_khz(int cpu, unsigned int khz)
 {
-	void __iomem *base = hfpll[cpu];
+	void __iomem *base = cpu < 0 ? hfpll_l2 : hfpll[cpu];
 	unsigned long flags;
 	u32 user = HFPLL_USER_VAL;
 	int i, ret = 0;
@@ -244,20 +257,75 @@ static int ef60_set_khz(int cpu, unsigned int khz)
 	if (i == 2000) {
 		/* no lock: leave the PLL off and stay on the aux source */
 		writel_relaxed(0, base + HFPLL_MODE);
-		cur_khz[cpu] = AUX_KHZ;
+		khz = AUX_KHZ;
 		ret = -EIO;
-		goto out;
+	} else {
+		writel_relaxed(0x7, base + HFPLL_MODE);
+		mb();
+		ef60_mux_set(cpu, PRI_SHIFT, PRI_SEL_HFPLL);
 	}
-	writel_relaxed(0x7, base + HFPLL_MODE);
-	mb();
-
-	ef60_mux_set(cpu, PRI_SHIFT, PRI_SEL_HFPLL);
-	cur_khz[cpu] = khz;
-out:
+	if (cpu < 0)
+		l2_cur_khz = khz;
+	else
+		cur_khz[cpu] = khz;
 	spin_unlock_irqrestore(&ef60_lock, flags);
 	if (ret)
-		pr_err("cpu%d: HFPLL did not lock at %u kHz, staying at 300 MHz\n", cpu, khz);
+		pr_err("%s%d: HFPLL did not lock, staying at 300 MHz\n", cpu < 0 ? "l2 " : "cpu", cpu);
 	return ret;
+}
+
+/* drivers/pmdomain/qcom/ef60_gx_vote.c */
+int ef60_cx_vote_level(unsigned int level);
+
+/* called with ef60_rail_lock held; CX corner the clocks need (stock hfpll_fmax[], l2-fmax) */
+static int ef60_cx_set(unsigned int level)
+{
+	int ret;
+
+	if (level == cx_level)
+		return 0;
+	if (level > CX_NORMAL && !cx_turbo_ok)
+		return -EINVAL;
+	ret = ef60_cx_vote_level(level);
+	if (ret) {
+		pr_err("CX level %u: %d\n", level, ret);
+		if (level > cx_level)
+			cx_turbo_ok = false;
+		return ret;
+	}
+	cx_level = level;
+	return 0;
+}
+
+static unsigned int ef60_cx_need(unsigned int cpu_max_khz, unsigned int l2_khz)
+{
+	return cpu_max_khz > HFPLL_NORMAL_MAX_KHZ || l2_khz > L2_NORMAL_MAX_KHZ ?
+	       CX_SUPER_TURBO : CX_NORMAL;
+}
+
+/*
+ * Stock update_l2_bw(): after a CPU clock change the L2 clock goes to the
+ * table value of the fastest CPU. Called with ef60_rail_lock held.
+ */
+static void ef60_l2_update(void)
+{
+	unsigned int top = 0, l2 = 0;
+	int i;
+
+	for (i = 0; i < NR_KRAIT; i++)
+		top = max(top, cur_khz[i]);
+	for (i = 0; i < ARRAY_SIZE(stock_tbl); i++)
+		if (stock_tbl[i].khz <= top)
+			l2 = stock_tbl[i].l2_khz;
+	if (!l2)
+		return;
+	if (l2 > L2_NORMAL_CAP_KHZ && (!cx_turbo_ok || ef60_cx_set(CX_SUPER_TURBO)))
+		l2 = L2_NORMAL_CAP_KHZ;
+	if (l2 != l2_cur_khz)
+		ef60_set_khz(-1, l2);
+	/* drop the CX corner again once neither the L2 nor a CPU needs it */
+	if (cx_level != ef60_cx_need(top, l2_cur_khz) && cx_level > CX_NORMAL)
+		ef60_cx_set(ef60_cx_need(top, l2_cur_khz));
 }
 
 /* rail voltage as the PMIC reports it, 0 if it cannot be read */
@@ -373,6 +441,14 @@ static int ef60_target_index(struct cpufreq_policy *policy, unsigned int index)
 			goto out;
 		}
 	}
+	/* stock: the HFPLL needs CX SUPER_TURBO above 1996.8 MHz, raised before the clock */
+	if (khz > HFPLL_NORMAL_MAX_KHZ) {
+		ret = ef60_cx_set(CX_SUPER_TURBO);
+		if (ret) {
+			need_uv[cpu] = old_need;
+			goto lower;
+		}
+	}
 	ret = ef60_set_khz(cpu, khz);
 	if (ret) {
 		/* the CPU is on the 300 MHz source now; keep what the rail had */
@@ -380,6 +456,8 @@ static int ef60_target_index(struct cpufreq_policy *policy, unsigned int index)
 		goto out;
 	}
 	need_uv[cpu] = new_need;
+	ef60_l2_update();
+lower:
 	want = ef60_rail_want();
 	if (volt_ok && want < rail_uv)
 		ef60_rail_set(want);
@@ -416,6 +494,8 @@ static int ef60_cpu_init(struct cpufreq_policy *policy)
 
 		mutex_lock(&ef60_rail_lock);
 		ret = ef60_set_khz(cpu, freq_tbl[safe].frequency);
+		if (!ret)
+			ef60_l2_update();
 		mutex_unlock(&ef60_rail_lock);
 		if (ret)
 			return ret;
@@ -505,7 +585,11 @@ static void ef60_show_state(struct seq_file *s)
 				readl_relaxed(b + HFPLL_STATUS));
 	}
 	if (s) {
-		seq_printf(s, "l2 mux %08x\n", krait_get_l2_indirect_reg(L2_MUX_REG));
+		seq_printf(s, "l2 mux %08x hfpll mode %x L %x user %x status %x cur %u cx %u\n",
+			   krait_get_l2_indirect_reg(L2_MUX_REG),
+			   readl_relaxed(hfpll_l2 + HFPLL_MODE), readl_relaxed(hfpll_l2 + HFPLL_L),
+			   readl_relaxed(hfpll_l2 + HFPLL_USER),
+			   readl_relaxed(hfpll_l2 + HFPLL_STATUS), l2_cur_khz, cx_level);
 		seq_printf(s, "rail %u uV (pmic %u, boot %u, max %u) volt %d\n", rail_uv,
 			   ef60_pmic_read_uv(), boot_uv, rail_max_uv, volt_ok);
 		if (saw)
@@ -603,9 +687,13 @@ static int __init ef60_krait_cpufreq_init(void)
 		if (!hfpll[i])
 			return -ENOMEM;
 	}
+	hfpll_l2 = ioremap(0xf9016000, 0x20);
 	efuse = ioremap(EFUSE_PHYS, 8);
-	if (!efuse)
+	if (!efuse || !hfpll_l2)
 		return -ENOMEM;
+	if ((krait_get_l2_indirect_reg(L2_MUX_REG) & 0x3) == PRI_SEL_HFPLL &&
+	    readl_relaxed(hfpll_l2 + HFPLL_MODE) == 0x7)
+		l2_cur_khz = readl_relaxed(hfpll_l2 + HFPLL_L) * REF_KHZ;
 	e0 = readl_relaxed(efuse);
 	e1 = readl_relaxed(efuse + 4);
 	iounmap(efuse);
@@ -655,11 +743,14 @@ static void ef60_register(struct work_struct *work)
 		pr_warn("max %u kHz capped to 960000 (no CX NORMAL vote)\n", cap);
 		cap = 960000;
 	}
-	/* above 1996.8 MHz the HFPLL needs CX SUPER_TURBO, which is not requested */
-	if (cap > HFPLL_NORMAL_MAX_KHZ) {
+	/* above 1996.8 MHz the HFPLL, above 1113.6 MHz the L2 need CX SUPER_TURBO */
+	cx_turbo_ok = cx_turbo && READ_ONCE(ef60_cx_nominal_voted);
+	if (cap > HFPLL_NORMAL_MAX_KHZ && !cx_turbo_ok) {
 		pr_warn("max %u kHz capped to 1958400 (CX NORMAL)\n", cap);
 		cap = 1958400;
 	}
+	if (!l2_cur_khz)
+		pr_warn("L2 clock source unknown\n");
 	for (i = 0; i < NR_KRAIT; i++) {
 		therm_tz[i] = thermal_zone_get_zone_by_name(tz_name[i]);
 		if (IS_ERR(therm_tz[i]))
