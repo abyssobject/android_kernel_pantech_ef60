@@ -545,6 +545,9 @@ static void mdp5_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	pm_runtime_get_sync(dev);
 
+	/* the CRTC holds the clocks now: drop the bootloader-splash hold */
+	mdp5_kms_release_splash_clocks(mdp5_kms);
+
 	if (mdp5_crtc->lm_cursor_enabled) {
 		/*
 		 * Restore LM cursor state, as it might have been lost

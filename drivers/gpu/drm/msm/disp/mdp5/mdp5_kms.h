@@ -67,8 +67,13 @@ struct mdp5_kms {
 	struct mdp_irq error_handler;
 
 	int enable_count;
+
+	/* extra clock reference from probe until the first CRTC enable */
+	bool splash_clk_hold;
 };
 #define to_mdp5_kms(x) container_of(x, struct mdp5_kms, base)
+
+void mdp5_kms_release_splash_clocks(struct mdp5_kms *mdp5_kms);
 
 /* Global private object state for tracking resources that are shared across
  * multiple kms objects (planes/crtcs/etc).

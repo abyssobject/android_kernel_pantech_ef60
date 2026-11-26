@@ -983,7 +983,61 @@ static int mdp5_dev_probe(struct platform_device *pdev)
 
 	mdp5_kms->base.base.irq = irq;
 
-	return msm_drv_probe(&pdev->dev, mdp5_kms_init, &mdp5_kms->base.base);
+	/*
+	 * Bootloader splash handoff: the MDP is still scanning out the
+	 * bootloader's frame, with the bootloader's (blue on ef60) underflow
+	 * colour, but no Linux consumer holds its clocks yet. Every
+	 * enable/disable pair before the first modeset then really gates
+	 * them: the DSI host's version read at probe (its bus clocks include
+	 * "mdp_core" and "bus"), and this driver's own runtime PM get/put
+	 * pairs in mdp5_init(). Each gap is an underrun in the bootloader's
+	 * colour. Like the vendor continuous-splash code, hold one reference
+	 * on the MDP clocks from here until the first CRTC enable
+	 * (mdp5_kms_release_splash_clocks()). The clocks are already running,
+	 * so this changes no rate and no hardware state.
+	 */
+	if (of_machine_is_compatible("pantech,ef60")) {
+		/*
+		 * Diagnostic: the bootloader always leaves the MDP running on
+		 * this board, so the registers can be read here. Log the
+		 * latched interrupt status and clear the INTF underrun bits,
+		 * so the "takeover:" line in mdp5_init() only shows underruns
+		 * that happened between this probe and the takeover.
+		 */
+		u32 st = readl(mdp5_kms->mmio + REG_MDP5_INTR_STATUS);
+		u32 ur = st & (MDP5_IRQ_INTF0_UNDER_RUN | MDP5_IRQ_INTF1_UNDER_RUN |
+			       MDP5_IRQ_INTF2_UNDER_RUN | MDP5_IRQ_INTF3_UNDER_RUN);
+
+		if (ur)
+			writel(ur, mdp5_kms->mmio + REG_MDP5_INTR_CLEAR);
+		DRM_DEV_INFO(&pdev->dev,
+			     "probe: intr status %08x (underrun bits %08x cleared), splash clock hold %s\n",
+			     st, ur,
+			     of_property_read_bool(pdev->dev.of_node,
+						   "qcom,no-splash-clk-hold") ? "off" : "on");
+	}
+
+	/* "qcom,no-splash-clk-hold": A/B switch for the diagnostic images */
+	if (!of_property_read_bool(pdev->dev.of_node, "qcom,no-splash-clk-hold")) {
+		mdp5_enable(mdp5_kms);
+		mdp5_kms->splash_clk_hold = true;
+	}
+
+	ret = msm_drv_probe(&pdev->dev, mdp5_kms_init, &mdp5_kms->base.base);
+	if (ret && mdp5_kms->splash_clk_hold) {
+		mdp5_kms->splash_clk_hold = false;
+		mdp5_disable(mdp5_kms);
+	}
+	return ret;
+}
+
+void mdp5_kms_release_splash_clocks(struct mdp5_kms *mdp5_kms)
+{
+	if (!mdp5_kms->splash_clk_hold)
+		return;
+	mdp5_kms->splash_clk_hold = false;
+	mdp5_disable(mdp5_kms);
+	DRM_DEV_INFO(&mdp5_kms->pdev->dev, "splash clock hold released\n");
 }
 
 static void mdp5_dev_remove(struct platform_device *pdev)
