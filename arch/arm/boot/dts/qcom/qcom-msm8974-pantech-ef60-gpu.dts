@@ -29,9 +29,7 @@
 		 * init corner SVS SOC) whenever the IOMMU is powered, also when
 		 * it is resumed without the GPU (TLB maintenance on unmap).
 		 */
-		power-domains = <&rpmpd MSM8974_VDDGFX>, <&mmcc OXILICX_GDSC>;
-		power-domain-names = "gx", "cx";
-		qcom,gx-level = <3>;
+		power-domains = <&mmcc OXILICX_GDSC>;
 
 		/* GFX3D_USER */
 		iommu-ctx@0 {
@@ -58,31 +56,21 @@
 	 */
 	iommus = <&gpu_iommu 0>, <&gpu_iommu 1>;
 	/*
-	 * GX rail corner vote like the vendor kernel (gdsc_oxili_gx
-	 * parent-supply = pm8841_s4_corner, qcom,init-voltage-corner = <3>
-	 * "SVS SOC"): the GDSC plus the rpmpd VDDGFX corner, which follows
-	 * the OPP required-opps below. Attached by adreno_gpu_init().
+	 * Back to the gpu19 power setup (last GPU kernel that booted on the
+	 * device): only the OXILI CX GDSC. Every image with the rpmpd VDDGFX
+	 * "gx" domain (gpu20-gpu23) stalled the boot with the display left on
+	 * the bootloader splash (vertical stripes, no ADB for > 88 s).
 	 */
-	power-domains = <&mmcc OXILICX_GDSC>, <&rpmpd MSM8974_VDDGFX>;
-	power-domain-names = "cx", "gx";
+	power-domains = <&mmcc OXILICX_GDSC>;
 	status = "okay";
 };
 
 /*
- * VDD_GFX (pm8841 S4) feeds the OXILI GX GDSC. The vendor kernel drives the
- * rail only through pm8841_s4_corner (corner key, init corner 3 SVS SOC);
- * its voltage-mode pm8841_s4 regulator has no consumer and no init voltage,
- * so the vendor kernel never sends a uV request for S4.
- * Mainline turned the 815-900 mV range into apply_uV and sent a fixed
- * 815 mV request at boot ("s4: Bringing 0uV into 815000-815000uV"), the
- * lowest value of the range, while the GPU ran at 200 MHz. Match the vendor
- * kernel: no voltage constraints and no always-on here, so Linux sends no
- * S4 voltage/enable request; the rail is enabled and set by the rpmpd
- * VDDGFX corner vote (gx power domain of the GPU) only.
+ * VDD_GFX (pm8841 S4) feeds the OXILI GX GDSC; keep it on as in gpu19
+ * (the boot-time 815-900 mV range from the board DT is unchanged).
  */
 &pm8841_s4 {
-	/delete-property/ regulator-min-microvolt;
-	/delete-property/ regulator-max-microvolt;
+	regulator-always-on;
 };
 
 /*
@@ -99,11 +87,6 @@
 	 * 320 MHz level, so this stays below it).
 	 */
 	/delete-node/ opp-27000000;
-
-	/* stock init corner of the GX rail (pm8841_s4_corner corner 3, SVS SOC) */
-	opp-200000000 {
-		required-opps = <&rpmpd_opp_svs_soc>;
-	};
 };
 
 /* keep a torn last ramoops record readable while debugging hard resets */
