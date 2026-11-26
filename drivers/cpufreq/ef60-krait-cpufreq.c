@@ -3,21 +3,27 @@
  * CPU frequency scaling for the Pantech IM-A900 (ef60, MSM8974 v2.2, Krait 400).
  *
  * Everything here follows the stock 3.4 kernel of this phone
- * (arch/arm/mach-msm/clock-krait.c, clock-krait-8974.c, msm8974.dtsi):
+ * (arch/arm/mach-msm/clock-krait.c, clock-krait-8974.c, krait-regulator.c,
+ * spm-v2.c, msm8974.dtsi, msm8974-v2-pm.dtsi):
  *  - HFPLL registers, config value 0x04D0405D, user value 0x8, VCO switch
  *    above 1248 MHz, lock = STATUS bit 16, enable sequence 0x2 -> 0x6 -> 0x7;
  *  - CPU clock mux in the L2 indirect register 0x4501 + 0x1000 * cpu:
  *    primary (bits 1:0) 1 = HFPLL, 0 = secondary; secondary (bits 3:2)
  *    2 = aux (gpll0 / 2 = 300 MHz); the same value goes to the LPL copy 8 bits up;
  *  - frequency steps and voltages of the speed1-pvs1-bin-v0 table plus the
- *    Pantech +25 mV.
+ *    Pantech +25 mV;
+ *  - CPU rail = pm8841 S5..S8 gang, set through the L2/APCS SAW2 (0xf9012000):
+ *    RST = 1, VCTL bits 7:0 = uV / 5000 on port 0, wait until PMIC_STS bits 7:0
+ *    show the value, then 1 us per 2395 uV of rise before the clock goes up.
+ *    Voltage up before frequency up, frequency down before voltage down.
  *
- * The CPU rail (pm8841 S5 gang) is NOT written by this driver. A step is only
- * offered when the voltage the boot loader left on the rail, read back from
- * the PMIC, already covers the stock requirement for it.
- *
- * Without ef60_krait_cpufreq.enable=1 nothing is changed: the driver only
- * prints the state it finds.
+ * Module parameters (all read-only after boot):
+ *  enable=1  scale at all; without it the driver only prints what it finds.
+ *  volt=1    write the CPU rail. Without it a step is only offered when the
+ *            voltage the boot loader left already covers its stock requirement.
+ *  max_khz   highest step to offer.
+ * The rail is never set below the boot voltage and never above the highest
+ * value of the stock table for the offered steps.
  */
 #define pr_fmt(fmt) "ef60-cpufreq: " fmt
 
@@ -27,11 +33,15 @@
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/pm_qos.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <linux/spmi.h>
+#include <linux/thermal.h>
+#include <linux/workqueue.h>
 
 #include <asm/krait-l2-accessors.h>
 
@@ -50,8 +60,9 @@
 #define HFPLL_USER_VAL		0x8
 #define HFPLL_USER_VCO		0x00100000
 #define HFPLL_LOW_VCO_MAX_KHZ	1248000
-/* stock hfpll_fmax[]: above this the HFPLL needs CX at NORMAL or higher */
+/* stock hfpll_fmax[]: 998.4 MHz at CX SVS_SOC, 1996.8 MHz at CX NORMAL */
 #define HFPLL_SVS_MAX_KHZ	998400
+#define HFPLL_NORMAL_MAX_KHZ	1996800
 
 #define MUX_REG(cpu)		(0x4501 + 0x1000 * (cpu))
 #define L2_MUX_REG		0x500
@@ -67,8 +78,40 @@
 #define PM8841_S5_RANGE		0x2040
 #define PM8841_S5_VSET		0x2041
 
+/* L2/APCS SAW2 v2 (stock msm_spm_reg_offsets_v2 and the qcom,spm@f9012000 node) */
+#define SAW_PHYS		0xf9012000
+#define SAW_ID			0x04
+#define SAW_CFG			0x08
+#define SAW_PMIC_STS		0x14
+#define SAW_RST			0x18
+#define SAW_VCTL		0x1c
+#define SAW_AVS_CTL		0x20
+#define SAW_AVS_LIMIT		0x24
+#define SAW_AVS_DLY		0x28
+#define SAW_AVS_HYST		0x2c
+#define SAW_SPM_DLY		0x34
+#define SAW_PMIC_DATA_0		0x40
+#define SAW_PMIC_DATA_1		0x44
+#define SAW_CFG_VAL		0x14
+#define SAW_SPM_DLY_VAL		0x3c102800
+#define SAW_PMIC_DATA_0_VAL	0x02030080
+#define SAW_PMIC_DATA_1_VAL	0x00030000
+#define SAW_VCTL_TIMEOUT_US	50
+#define SAW_PORT_VCTL		0
+#define SAW_PORT_PHASE		1
+#define PMIC_STEP_UV		5000
+#define SLEW_UV_PER_US		2395
+
+/* stock msm-thermal: limit 90 C, hysteresis 10, two steps per second. Kept lower here. */
+#define THERM_LIMIT_MC		80000
+#define THERM_HYST_MC		10000
+#define THERM_STEP		2
+#define THERM_POLL_MS		1000
+
 static bool enable;
 module_param(enable, bool, 0444);
+static bool volt;
+module_param(volt, bool, 0444);
 static unsigned int max_khz = 960000;
 module_param(max_khz, uint, 0444);
 static unsigned int start_ms = 12000;
@@ -86,24 +129,61 @@ static const struct {
 	unsigned int khz;
 	unsigned int uv;	/* table value, without the +25 mV */
 } stock_tbl[] = {
-	{  576000, 775000 },
-	{  652800, 785000 },
-	{  729600, 795000 },
-	{  806400, 805000 },
-	{  883200, 815000 },
-	{  960000, 825000 },
-	{ 1036800, 835000 },
-	{ 1113600, 850000 },
-	{ 1190400, 860000 },
-	{ 1267200, 870000 },
+	{  576000,  775000 },
+	{  652800,  785000 },
+	{  729600,  795000 },
+	{  806400,  805000 },
+	{  883200,  815000 },
+	{  960000,  825000 },
+	{ 1036800,  835000 },
+	{ 1113600,  850000 },
+	{ 1190400,  860000 },
+	{ 1267200,  870000 },
+	{ 1344000,  885000 },
+	{ 1420800,  895000 },
+	{ 1497600,  905000 },
+	{ 1574400,  920000 },
+	{ 1651200,  935000 },
+	{ 1728000,  950000 },
+	{ 1804800,  965000 },
+	{ 1881600,  980000 },
+	{ 1958400,  995000 },
+	{ 2035200, 1005000 },
+	{ 2112000, 1020000 },
+	{ 2188800, 1035000 },
+	{ 2265600, 1050000 },
 };
 #define STOCK_UV_ADD		25000
 
 static void __iomem *hfpll[NR_KRAIT];
+static void __iomem *saw;
+static struct regmap *pmic_map;
 static unsigned int cur_khz[NR_KRAIT];
-static unsigned int rail_uv;
+static unsigned int need_uv[NR_KRAIT];
+static unsigned int boot_uv;		/* rail voltage found at boot = floor */
+static unsigned int rail_uv;		/* rail voltage now */
+static unsigned int rail_max_uv;	/* highest value this boot may write */
+static bool volt_ok;
 static struct cpufreq_frequency_table freq_tbl[ARRAY_SIZE(stock_tbl) + 1];
+static int tbl_top;
 static DEFINE_SPINLOCK(ef60_lock);
+static DEFINE_MUTEX(ef60_rail_lock);
+
+static struct freq_qos_request therm_req[NR_KRAIT];
+static bool therm_req_on[NR_KRAIT];
+static struct thermal_zone_device *therm_tz[NR_KRAIT];
+static int therm_cap;			/* index into freq_tbl */
+static int therm_last_mc;
+
+static unsigned int ef60_uv_for(unsigned int khz)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(stock_tbl); i++)
+		if (stock_tbl[i].khz == khz)
+			return stock_tbl[i].uv + STOCK_UV_ADD;
+	return 0;
+}
 
 static void ef60_mux_set(int cpu, int shift, u32 sel)
 {
@@ -180,9 +260,132 @@ out:
 	return ret;
 }
 
+/* rail voltage as the PMIC reports it, 0 if it cannot be read */
+static unsigned int ef60_pmic_read_uv(void)
+{
+	unsigned int range, vset;
+
+	if (!pmic_map || regmap_read(pmic_map, PM8841_S5_RANGE, &range) ||
+	    regmap_read(pmic_map, PM8841_S5_VSET, &vset))
+		return 0;
+	/* FTSMPS range 0: 5 mV per step from 0 (stock setpoint = uV / 5000) */
+	return range == 0 ? vset * PMIC_STEP_UV : 0;
+}
+
+/* stock msm_spm_drv_set_vdd(): returns 0 once PMIC_STS shows the level */
+static int ef60_saw_set_vsel(u32 vsel)
+{
+	u32 v;
+	int t;
+
+	writel_relaxed(1, saw + SAW_RST);
+	v = readl_relaxed(saw + SAW_VCTL);
+	v &= ~0x700ff;
+	v |= vsel | (SAW_PORT_VCTL << 16);
+	writel_relaxed(v, saw + SAW_VCTL);
+	writel_relaxed(SAW_PMIC_DATA_0_VAL, saw + SAW_PMIC_DATA_0);
+	writel_relaxed(SAW_PMIC_DATA_1_VAL, saw + SAW_PMIC_DATA_1);
+	for (t = SAW_VCTL_TIMEOUT_US; t; t--) {
+		if ((readl_relaxed(saw + SAW_PMIC_STS) & 0xff) == vsel)
+			return 0;
+		udelay(1);
+	}
+	return -EIO;
+}
+
+/* stock msm_spm_drv_set_pmic_data(): a port other than VCTL, wait for the PMIC FSM to idle */
+static int ef60_saw_set_port(u32 port, u32 data)
+{
+	u32 v;
+	int t;
+
+	v = readl_relaxed(saw + SAW_VCTL);
+	v &= ~0x700ff;
+	v |= (data & 0xff) | (port << 16);
+	writel_relaxed(v, saw + SAW_VCTL);
+	mb();
+	for (t = SAW_VCTL_TIMEOUT_US; t; t--) {
+		if (((readl_relaxed(saw + SAW_PMIC_STS) >> 16) & 0x3) == 0)
+			return 0;
+		udelay(1);
+	}
+	return -EIO;
+}
+
+/* called with ef60_rail_lock held */
+static int ef60_rail_set(unsigned int uv)
+{
+	unsigned int old = rail_uv, got;
+	int ret;
+
+	if (uv == rail_uv)
+		return 0;
+	if (uv < boot_uv || uv > rail_max_uv || uv % PMIC_STEP_UV)
+		return -EINVAL;
+
+	ret = ef60_saw_set_vsel(uv / PMIC_STEP_UV);
+	got = ef60_pmic_read_uv();
+	if (got != uv) {
+		pr_err("rail: asked %u uV, PMIC reports %u uV (saw %d), voltage scaling off\n",
+		       uv, got, ret);
+		if (got)
+			rail_uv = got;
+		volt_ok = false;
+		return -EIO;
+	}
+	rail_uv = uv;
+	if (uv > old) {
+		/* stock krait_voltage_increase(): let the rail settle before the clock rises */
+		mb();
+		udelay(DIV_ROUND_UP(uv - old, SLEW_UV_PER_US));
+	}
+	return 0;
+}
+
+static unsigned int ef60_rail_want(void)
+{
+	unsigned int want = boot_uv;
+	int i;
+
+	for (i = 0; i < NR_KRAIT; i++)
+		want = max(want, need_uv[i]);
+	return want;
+}
+
 static int ef60_target_index(struct cpufreq_policy *policy, unsigned int index)
 {
-	return ef60_set_khz(policy->cpu, freq_tbl[index].frequency);
+	unsigned int cpu = policy->cpu, khz = freq_tbl[index].frequency;
+	unsigned int new_need = max(ef60_uv_for(khz), boot_uv), old_need, want;
+	int ret;
+
+	mutex_lock(&ef60_rail_lock);
+	old_need = need_uv[cpu];
+	if (new_need > rail_uv) {
+		if (!volt_ok) {
+			ret = -EINVAL;
+			goto out;
+		}
+		/* raise the rail first, to what all CPUs need with this one at the new step */
+		need_uv[cpu] = new_need;
+		ret = ef60_rail_set(ef60_rail_want());
+		if (ret) {
+			need_uv[cpu] = old_need;
+			goto out;
+		}
+	}
+	ret = ef60_set_khz(cpu, khz);
+	if (ret) {
+		/* the CPU is on the 300 MHz source now; keep what the rail had */
+		need_uv[cpu] = max(old_need, new_need);
+		goto out;
+	}
+	need_uv[cpu] = new_need;
+	want = ef60_rail_want();
+	if (volt_ok && want < rail_uv)
+		ef60_rail_set(want);
+out:
+	mutex_unlock(&ef60_rail_lock);
+	return ret;
 }
 
 static unsigned int ef60_get(unsigned int cpu)
@@ -193,22 +396,27 @@ static unsigned int ef60_get(unsigned int cpu)
 static int ef60_cpu_init(struct cpufreq_policy *policy)
 {
 	unsigned int cpu = policy->cpu, khz;
-	int i, top = 0;
+	int i, safe = 0;
 
 	if (cpu >= NR_KRAIT)
 		return -ENODEV;
 
-	for (i = 0; freq_tbl[i].frequency != CPUFREQ_TABLE_END; i++)
-		top = i;
+	/* highest step the rail covers as it is now */
+	for (i = 0; i <= tbl_top; i++)
+		if (ef60_uv_for(freq_tbl[i].frequency) <= boot_uv)
+			safe = i;
 
 	khz = ef60_read_khz(cpu);
-	for (i = 0; freq_tbl[i].frequency != CPUFREQ_TABLE_END; i++)
+	for (i = 0; i <= tbl_top; i++)
 		if (freq_tbl[i].frequency == khz)
 			break;
-	if (freq_tbl[i].frequency == CPUFREQ_TABLE_END) {
-		/* not on a table step (e.g. still on the boot source): go to the top step */
-		int ret = ef60_set_khz(cpu, freq_tbl[top].frequency);
+	if (i > tbl_top) {
+		/* not on a table step (e.g. still on the boot source): go to a step the boot voltage covers */
+		int ret;
 
+		mutex_lock(&ef60_rail_lock);
+		ret = ef60_set_khz(cpu, freq_tbl[safe].frequency);
+		mutex_unlock(&ef60_rail_lock);
 		if (ret)
 			return ret;
 	} else {
@@ -217,7 +425,21 @@ static int ef60_cpu_init(struct cpufreq_policy *policy)
 
 	policy->freq_table = freq_tbl;
 	policy->cpuinfo.transition_latency = 100 * NSEC_PER_USEC;
+
+	if (freq_qos_add_request(&policy->constraints, &therm_req[cpu], FREQ_QOS_MAX,
+				 freq_tbl[READ_ONCE(therm_cap)].frequency) >= 0)
+		therm_req_on[cpu] = true;
 	return 0;
+}
+
+static void ef60_cpu_exit(struct cpufreq_policy *policy)
+{
+	unsigned int cpu = policy->cpu;
+
+	if (cpu < NR_KRAIT && therm_req_on[cpu]) {
+		therm_req_on[cpu] = false;
+		freq_qos_remove_request(&therm_req[cpu]);
+	}
 }
 
 static struct cpufreq_driver ef60_cpufreq_driver = {
@@ -227,7 +449,41 @@ static struct cpufreq_driver ef60_cpufreq_driver = {
 	.target_index	= ef60_target_index,
 	.get		= ef60_get,
 	.init		= ef60_cpu_init,
+	.exit		= ef60_cpu_exit,
 };
+
+/* Frequency cap by CPU temperature, two table steps per second like the stock msm-thermal. */
+static void ef60_therm_poll(struct work_struct *work);
+static DECLARE_DELAYED_WORK(ef60_therm_work, ef60_therm_poll);
+
+static void ef60_therm_poll(struct work_struct *work)
+{
+	int i, t, hot = INT_MIN, cap = therm_cap;
+
+	for (i = 0; i < NR_KRAIT; i++)
+		if (therm_tz[i] && !thermal_zone_get_temp(therm_tz[i], &t))
+			hot = max(hot, t);
+	therm_last_mc = hot;
+	if (hot == INT_MIN) {
+		/* no reading: fall back to what the boot voltage covers */
+		for (cap = tbl_top; cap > 0; cap--)
+			if (ef60_uv_for(freq_tbl[cap].frequency) <= boot_uv)
+				break;
+	} else if (hot >= THERM_LIMIT_MC) {
+		cap = max(cap - THERM_STEP, 0);
+	} else if (hot <= THERM_LIMIT_MC - THERM_HYST_MC) {
+		cap = min(cap + THERM_STEP, tbl_top);
+	}
+	if (cap != therm_cap) {
+		if (cap < therm_cap && (therm_cap == tbl_top || cap == 0))
+			pr_info("thermal: %d mC, max %u kHz\n", hot, freq_tbl[cap].frequency);
+		WRITE_ONCE(therm_cap, cap);
+		for (i = 0; i < NR_KRAIT; i++)
+			if (therm_req_on[i])
+				freq_qos_update_request(&therm_req[i], freq_tbl[cap].frequency);
+	}
+	schedule_delayed_work(&ef60_therm_work, msecs_to_jiffies(THERM_POLL_MS));
+}
 
 static void ef60_show_state(struct seq_file *s)
 {
@@ -238,21 +494,30 @@ static void ef60_show_state(struct seq_file *s)
 		void __iomem *b = hfpll[cpu];
 
 		if (s)
-			seq_printf(s, "cpu%d mux %08x hfpll mode %x L %x user %x status %x cur %u\n",
+			seq_printf(s, "cpu%d mux %08x hfpll mode %x L %x user %x status %x cur %u need %u\n",
 				   cpu, mux, readl_relaxed(b + HFPLL_MODE),
 				   readl_relaxed(b + HFPLL_L), readl_relaxed(b + HFPLL_USER),
-				   readl_relaxed(b + HFPLL_STATUS), cur_khz[cpu]);
+				   readl_relaxed(b + HFPLL_STATUS), cur_khz[cpu], need_uv[cpu]);
 		else
 			pr_info("cpu%d mux %08x hfpll mode %x L %x user %x status %x\n",
 				cpu, mux, readl_relaxed(b + HFPLL_MODE),
 				readl_relaxed(b + HFPLL_L), readl_relaxed(b + HFPLL_USER),
 				readl_relaxed(b + HFPLL_STATUS));
 	}
-	if (s)
-		seq_printf(s, "l2 mux %08x rail %u uV\n",
-			   krait_get_l2_indirect_reg(L2_MUX_REG), rail_uv);
-	else
+	if (s) {
+		seq_printf(s, "l2 mux %08x\n", krait_get_l2_indirect_reg(L2_MUX_REG));
+		seq_printf(s, "rail %u uV (pmic %u, boot %u, max %u) volt %d\n", rail_uv,
+			   ef60_pmic_read_uv(), boot_uv, rail_max_uv, volt_ok);
+		if (saw)
+			seq_printf(s, "saw cfg %x sts %x vctl %x data0 %x data1 %x\n",
+				   readl_relaxed(saw + SAW_CFG), readl_relaxed(saw + SAW_PMIC_STS),
+				   readl_relaxed(saw + SAW_VCTL), readl_relaxed(saw + SAW_PMIC_DATA_0),
+				   readl_relaxed(saw + SAW_PMIC_DATA_1));
+		seq_printf(s, "thermal %d mC cap %u kHz\n", therm_last_mc,
+			   freq_tbl[therm_cap].frequency);
+	} else {
 		pr_info("l2 mux %08x\n", krait_get_l2_indirect_reg(L2_MUX_REG));
+	}
 }
 
 static int ef60_state_show(struct seq_file *s, void *unused)
@@ -262,13 +527,10 @@ static int ef60_state_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(ef60_state);
 
-/* voltage the boot loader left on the pm8841 S5 gang, 0 if it cannot be read */
-static unsigned int ef60_read_rail_uv(void)
+static void ef60_find_pmic(void)
 {
 	struct device_node *np;
 	struct spmi_device *sdev = NULL;
-	struct regmap *map;
-	unsigned int range, vset;
 	u32 sid;
 
 	for_each_compatible_node(np, NULL, "qcom,pm8841") {
@@ -278,18 +540,50 @@ static unsigned int ef60_read_rail_uv(void)
 			break;
 		}
 	}
-	if (!sdev)
-		return 0;
-	map = dev_get_regmap(&sdev->dev, NULL);
-	if (!map || regmap_read(map, PM8841_S5_RANGE, &range) ||
-	    regmap_read(map, PM8841_S5_VSET, &vset)) {
-		put_device(&sdev->dev);
-		return 0;
+	if (sdev)
+		pmic_map = dev_get_regmap(&sdev->dev, NULL);	/* the PMIC device stays */
+}
+
+/*
+ * Stock SAW init values, then a write of the voltage the rail already has:
+ * voltage scaling is only used when that round trip is confirmed both by the
+ * SAW status and by the PMIC register.
+ */
+static bool ef60_saw_init(void)
+{
+	u32 id;
+	int ret;
+
+	saw = ioremap(SAW_PHYS, 0x1000);
+	if (!saw)
+		return false;
+	id = readl_relaxed(saw + SAW_ID);
+	if (!(id & BIT(2))) {
+		pr_err("saw: no PMIC arbiter (id %08x)\n", id);
+		return false;
 	}
-	put_device(&sdev->dev);
-	pr_info("pm8841 S5 range %u vset 0x%02x\n", range, vset);
-	/* FTSMPS range 0: 5 mV per step from 0 (stock setpoint = uV / 5000) */
-	return range == 0 ? vset * 5000 : 0;
+	writel_relaxed(SAW_CFG_VAL, saw + SAW_CFG);
+	writel_relaxed(0, saw + SAW_AVS_CTL);
+	writel_relaxed(0, saw + SAW_AVS_HYST);
+	writel_relaxed(0, saw + SAW_AVS_LIMIT);
+	writel_relaxed(0, saw + SAW_AVS_DLY);
+	writel_relaxed(SAW_SPM_DLY_VAL, saw + SAW_SPM_DLY);
+	writel_relaxed(SAW_PMIC_DATA_0_VAL, saw + SAW_PMIC_DATA_0);
+	writel_relaxed(SAW_PMIC_DATA_1_VAL, saw + SAW_PMIC_DATA_1);
+	mb();
+
+	ret = ef60_saw_set_vsel(boot_uv / PMIC_STEP_UV);
+	pr_info("saw: same-value write %u uV: ret %d, sts %08x, pmic %u uV\n", boot_uv, ret,
+		readl_relaxed(saw + SAW_PMIC_STS), ef60_pmic_read_uv());
+	if (ret || ef60_pmic_read_uv() != boot_uv)
+		return false;
+
+	/* stock runs up to 4 phases under load (register value = count - 1) */
+	ret = ef60_saw_set_port(SAW_PORT_PHASE, 3);
+	pr_info("saw: 4 phases: ret %d, pmic %u uV\n", ret, ef60_pmic_read_uv());
+	if (ret || ef60_pmic_read_uv() != boot_uv)
+		return false;
+	return true;
 }
 
 static void ef60_register(struct work_struct *work);
@@ -322,8 +616,9 @@ static int __init ef60_krait_cpufreq_init(void)
 	pr_info("efuse %08x %08x: speed%u-pvs%u-v%u (speed blown %u, pvs blown %u)\n",
 		e0, e1, speed, pvs, pvs_ver, !!(e0 & BIT(3)), !!(e1 & BIT(21)));
 
-	rail_uv = ef60_read_rail_uv();
-	pr_info("CPU rail (pm8841 S5 gang) at boot: %u uV\n", rail_uv);
+	ef60_find_pmic();
+	boot_uv = rail_uv = ef60_pmic_read_uv();
+	pr_info("CPU rail (pm8841 S5 gang) at boot: %u uV\n", boot_uv);
 	ef60_show_state(NULL);
 	debugfs_create_file("ef60_krait", 0444, NULL, NULL, &ef60_state_fops);
 
@@ -336,7 +631,7 @@ static int __init ef60_krait_cpufreq_init(void)
 		pr_err("not a speed1-pvs1-v0 part, scaling refused\n");
 		return 0;
 	}
-	if (!rail_uv) {
+	if (!boot_uv || boot_uv % PMIC_STEP_UV) {
 		pr_err("CPU rail voltage unknown, scaling refused\n");
 		return 0;
 	}
@@ -350,29 +645,64 @@ static int __init ef60_krait_cpufreq_init(void)
  */
 static void ef60_register(struct work_struct *work)
 {
-	int i, n = 0, ret;
+	static const char * const tz_name[NR_KRAIT] = {
+		"cpu0-thermal", "cpu1-thermal", "cpu2-thermal", "cpu3-thermal",
+	};
+	unsigned int cap = max_khz;
+	int i, n = 0, ret, tz = 0;
 
-	if (max_khz > HFPLL_SVS_MAX_KHZ && !READ_ONCE(ef60_cx_nominal_voted)) {
-		pr_warn("max_khz %u capped to 960000 (no CX NORMAL vote)\n", max_khz);
-		max_khz = 960000;
+	if (cap > HFPLL_SVS_MAX_KHZ && !READ_ONCE(ef60_cx_nominal_voted)) {
+		pr_warn("max %u kHz capped to 960000 (no CX NORMAL vote)\n", cap);
+		cap = 960000;
 	}
+	/* above 1996.8 MHz the HFPLL needs CX SUPER_TURBO, which is not requested */
+	if (cap > HFPLL_NORMAL_MAX_KHZ) {
+		pr_warn("max %u kHz capped to 1958400 (CX NORMAL)\n", cap);
+		cap = 1958400;
+	}
+	for (i = 0; i < NR_KRAIT; i++) {
+		therm_tz[i] = thermal_zone_get_zone_by_name(tz_name[i]);
+		if (IS_ERR(therm_tz[i]))
+			therm_tz[i] = NULL;
+		else
+			tz++;
+	}
+	if (volt) {
+		if (!tz)
+			pr_err("no CPU thermal zone, voltage scaling refused\n");
+		else
+			volt_ok = ef60_saw_init();
+		pr_info("voltage scaling %s\n", volt_ok ? "on" : "off");
+	}
+
+	rail_max_uv = boot_uv;
 	for (i = 0; i < ARRAY_SIZE(stock_tbl); i++) {
-		if (stock_tbl[i].khz > max_khz ||
-		    stock_tbl[i].uv + STOCK_UV_ADD > rail_uv)
+		unsigned int uv = stock_tbl[i].uv + STOCK_UV_ADD;
+
+		if (stock_tbl[i].khz > cap || (uv > boot_uv && !volt_ok))
 			continue;
 		freq_tbl[n].driver_data = i;
 		freq_tbl[n].frequency = stock_tbl[i].khz;
+		rail_max_uv = max(rail_max_uv, uv);
 		n++;
 	}
 	freq_tbl[n].frequency = CPUFREQ_TABLE_END;
 	if (!n) {
-		pr_err("no stock step fits %u uV, scaling refused\n", rail_uv);
+		pr_err("no stock step fits %u uV, scaling refused\n", boot_uv);
 		return;
 	}
-	pr_info("%d steps, %u..%u kHz, rail stays at %u uV\n", n,
-		freq_tbl[0].frequency, freq_tbl[n - 1].frequency, rail_uv);
+	tbl_top = n - 1;
+	therm_cap = tbl_top;
+	for (i = 0; i < NR_KRAIT; i++)
+		need_uv[i] = boot_uv;
+	pr_info("%d steps, %u..%u kHz, rail %u..%u uV%s\n", n, freq_tbl[0].frequency,
+		freq_tbl[tbl_top].frequency, boot_uv, rail_max_uv,
+		volt_ok ? "" : " (not written)");
 	ret = cpufreq_register_driver(&ef60_cpufreq_driver);
-	if (ret)
+	if (ret) {
 		pr_err("cpufreq_register_driver: %d\n", ret);
+		return;
+	}
+	schedule_delayed_work(&ef60_therm_work, msecs_to_jiffies(THERM_POLL_MS));
 }
 late_initcall(ef60_krait_cpufreq_init);
