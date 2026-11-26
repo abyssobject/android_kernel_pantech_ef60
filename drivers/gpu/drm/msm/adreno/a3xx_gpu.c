@@ -138,6 +138,27 @@ static int a3xx_hw_init(struct msm_gpu *gpu)
 		DRM_DEV_INFO(&gpu->pdev->dev, "a3xx: OCMEM and bus votes set at first use\n");
 	}
 
+	/*
+	 * ef60: the GX power domain is not really cut across runtime suspend
+	 * (CP_SCRATCH_REG2 still held the last fence in every hang dump), so
+	 * hw_init reprograms a core that kept its old state, and about once in
+	 * a few thousand resumes the CP then stalled in the first submit
+	 * (rptr 80). The vendor driver soft resets a core whose regulator was
+	 * left on before starting it; do the same.
+	 */
+	if (of_machine_is_compatible("pantech,ef60")) {
+		static bool said;
+
+		if (!said && gpu_read(gpu, REG_AXXX_CP_SCRATCH_REG2)) {
+			said = true;
+			DRM_DEV_INFO(&gpu->pdev->dev,
+				     "a3xx: state retained across power down, soft reset in hw_init\n");
+		}
+		gpu_write(gpu, REG_A3XX_RBBM_SW_RESET_CMD, 1);
+		gpu_read(gpu, REG_A3XX_RBBM_SW_RESET_CMD);
+		gpu_write(gpu, REG_A3XX_RBBM_SW_RESET_CMD, 0);
+	}
+
 	if (adreno_is_a305(adreno_gpu)) {
 		/* Set up 16 deep read/write request queues: */
 		gpu_write(gpu, REG_A3XX_VBIF_IN_RD_LIM_CONF0, 0x10101010);
