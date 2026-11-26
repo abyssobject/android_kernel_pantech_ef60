@@ -76,6 +76,7 @@ struct pm8941_pwrkey {
 	unsigned int revision;
 	unsigned int subtype;
 	struct notifier_block reboot_notifier;
+	bool ps_hold_notifier;
 
 	u32 code;
 	u32 sw_debounce_time_us;
@@ -393,7 +394,14 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 		return error;
 	}
 
-	if (pwrkey->data->supports_ps_hold_poff_config) {
+	/*
+	 * ef60: leave PS_HOLD as the bootloader configured it. A PMIC hard
+	 * reset on restart loses the IMEM restart reason the Pantech LK reads,
+	 * so "reboot bootloader" ended up in a normal boot.
+	 */
+	pwrkey->ps_hold_notifier = pwrkey->data->supports_ps_hold_poff_config &&
+				   !of_machine_is_compatible("pantech,ef60");
+	if (pwrkey->ps_hold_notifier) {
 		pwrkey->reboot_notifier.notifier_call = pm8941_reboot_notify;
 		error = register_reboot_notifier(&pwrkey->reboot_notifier);
 		if (error) {
@@ -416,7 +424,7 @@ static void pm8941_pwrkey_remove(struct platform_device *pdev)
 {
 	struct pm8941_pwrkey *pwrkey = platform_get_drvdata(pdev);
 
-	if (pwrkey->data->supports_ps_hold_poff_config)
+	if (pwrkey->ps_hold_notifier)
 		unregister_reboot_notifier(&pwrkey->reboot_notifier);
 }
 
