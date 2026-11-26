@@ -806,6 +806,31 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
 			mdp5_write(mdp5_kms, REG_MDP5_INTF_UNDERFLOW_COLOR(i), 0);
 			mdp5_write(mdp5_kms, REG_MDP5_INTF_BORDER_COLOR(i), 0);
 		}
+
+		/*
+		 * Bus (AXI) clock source rate, if the board asks for one. This
+		 * used to be an assigned-clock-rates on the MDSS node, applied
+		 * at its probe while no Linux consumer had the clock enabled:
+		 * the RCG was then switched to a PLL the clock framework had
+		 * not turned on ("mmss_axi_clk_src: rcg didn't update its
+		 * configuration") under the bootloader's running scanout. Do
+		 * it here instead, with the MDP clocks enabled, so the new
+		 * parent PLL is enabled before the switch, and after the
+		 * underflow colour is black.
+		 */
+		{
+			u32 axi_rate;
+
+			if (mdp5_kms->axi_clk &&
+			    !of_property_read_u32(pdev->dev.of_node,
+						  "qcom,axi-clk-rate", &axi_rate)) {
+				int r = clk_set_rate(mdp5_kms->axi_clk, axi_rate);
+
+				DRM_DEV_INFO(&pdev->dev,
+					     "bus clock set to %u Hz with clocks on (ret %d, now %lu)\n",
+					     axi_rate, r, clk_get_rate(mdp5_kms->axi_clk));
+			}
+		}
 		pm_runtime_put_sync(&pdev->dev);
 	}
 

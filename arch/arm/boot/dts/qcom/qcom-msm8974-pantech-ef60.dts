@@ -298,13 +298,19 @@
 	 * NOMINAL 291.75 MHz / HIGH 466.8 MHz, rate chosen by msm_bus from the MDP
 	 * request (ib 6.4 GB/s / 16-byte bus). 291.75 MHz is the stock NOMINAL
 	 * limit; the matching CX NOMINAL vote is placed on &mdp below.
+	 *
+	 * The rate is no longer an assigned-clock-rates here: applied at the
+	 * MDSS probe, with no Linux consumer holding the clock, it switched
+	 * the RCG to MMPLL1 before that PLL was enabled ("mmss_axi_clk_src:
+	 * rcg didn't update its configuration" at 2.1 s, under the
+	 * bootloader's scanout). The MDP driver now sets the same rate with
+	 * its clocks enabled (qcom,axi-clk-rate on &mdp).
 	 */
-	assigned-clocks = <&mmcc MMSS_AXI_CLK_SRC>;
-	assigned-clock-rates = <291750000>;
 };
 
 &mdp {
 	iommus = <&mdp_iommu 0>;
+	qcom,axi-clk-rate = <291750000>;
 
 	/*
 	 * Stock: mdp_clk_src fmax NOMINAL 240 MHz (v2 override), HIGH 320 MHz, and
