@@ -787,6 +787,28 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
 	config = mdp5_cfg_get_config(mdp5_kms->cfg);
 	mdp5_kms->caps = config->hw->mdp.caps;
 
+	/*
+	 * While the bootloader's splash is still being scanned out, the core
+	 * clock is changed below. Any underrun in that window used to show the
+	 * bootloader's underflow colour (a blue flash on ef60). Make the
+	 * underflow and border colours black on every interface first; the
+	 * encoder writes the same values again on modeset. Colour registers
+	 * only, no change to timing, clocks or panel power.
+	 */
+	{
+		int i;
+
+		pm_runtime_get_sync(&pdev->dev);
+		for (i = 0; i < MDP5_INTF_NUM_MAX; i++) {
+			if (!config->hw->intf.base[i] ||
+			    mdp5_cfg_intf_is_virtual(config->hw->intf.connect[i]))
+				continue;
+			mdp5_write(mdp5_kms, REG_MDP5_INTF_UNDERFLOW_COLOR(i), 0);
+			mdp5_write(mdp5_kms, REG_MDP5_INTF_BORDER_COLOR(i), 0);
+		}
+		pm_runtime_put_sync(&pdev->dev);
+	}
+
 	/* TODO: compute core clock rate at runtime */
 	{
 		unsigned long max_clk = config->hw->max_clk;

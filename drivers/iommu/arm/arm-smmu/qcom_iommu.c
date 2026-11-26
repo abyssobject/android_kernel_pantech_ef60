@@ -357,7 +357,7 @@ static void qcom_iommu_dbg_work(struct work_struct *work)
 	}
 	pm_runtime_put(qi->dev);
 again:
-	if (++qi->dbg_ticks < 240)
+	if (++qi->dbg_ticks < 600)
 		schedule_delayed_work(&qi->dbg_work, HZ / 2);
 }
 
@@ -1200,7 +1200,7 @@ static int qcom_iommu_device_probe(struct platform_device *pdev)
 		pm_runtime_put_sync(dev);
 	}
 
-	if (qcom_iommu->cfg && qcom_iommu->cfg->halt) {
+	if (qcom_iommu->cfg) {
 		INIT_DELAYED_WORK(&qcom_iommu->dbg_work, qcom_iommu_dbg_work);
 		schedule_delayed_work(&qcom_iommu->dbg_work, 2 * HZ);
 	}
@@ -1218,7 +1218,7 @@ static void qcom_iommu_device_remove(struct platform_device *pdev)
 {
 	struct qcom_iommu_dev *qcom_iommu = platform_get_drvdata(pdev);
 
-	if (qcom_iommu->cfg && qcom_iommu->cfg->halt)
+	if (qcom_iommu->cfg)
 		cancel_delayed_work_sync(&qcom_iommu->dbg_work);
 	pm_runtime_force_suspend(&pdev->dev);
 	platform_set_drvdata(pdev, NULL);
