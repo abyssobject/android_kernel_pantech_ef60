@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ef60 isolation image A: everything the GPU kernel adds EXCEPT the GPU
+ * itself. The GPU IOMMU probes and pm8841_s4 (VDD_GFX) stays on, the
+ * Adreno node stays disabled, so SurfaceFlinger keeps softpipe. Used to tell
+ * whether the boot-time blue screen / stripes seen with GPU kernels come from
+ * these platform changes or from the GPU being active.
+ */
+#include "qcom-msm8974-pantech-ef60-gpu.dts"
+
+&gpu {
+	status = "disabled";
+};
