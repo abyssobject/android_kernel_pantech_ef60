@@ -129,7 +129,15 @@ static int ef60_prepare(struct drm_panel *panel)
 		ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
 		if (ret)
 			return ret;
-		gpiod_direction_output(ctx->bl_en_gpio, 1);
+		/*
+		 * BL_EN stays low here. The bootloader stops the video stream
+		 * before it starts the kernel but leaves the panel lit, so the
+		 * panel showed an undriven (blue) screen until the first frame.
+		 * The backlight comes back from drm_panel_enable() ->
+		 * backlight_enable() -> ef60_bl_update_status(), i.e. once the
+		 * DSI video stream is running again (stock: BL_EN goes high on
+		 * the first non-zero brightness after the panel is on).
+		 */
 		ctx->powered = true;
 		dev_info(dev, "ef60 panel: keeping the bootloader (splash) panel state\n");
 		return 0;
@@ -169,9 +177,12 @@ static int ef60_prepare(struct drm_panel *panel)
 		goto err_reset;
 	}
 
-	/* stock: BL_EN is driven high on the first non-zero brightness; the
-	 * brightness is non-zero here (on-sequence sets 51 00 6e) */
-	gpiod_set_value_cansleep(ctx->bl_en_gpio, 1);
+	/*
+	 * stock: BL_EN is driven high on the first non-zero brightness after
+	 * the panel is on. That is done by the backlight device from
+	 * drm_panel_enable(), after the video stream has started, so the panel
+	 * is never lit without a picture.
+	 */
 	ctx->powered = true;
 	return 0;
 
@@ -284,6 +295,48 @@ static struct backlight_device *ef60_create_backlight(struct mipi_dsi_device *ds
 					      &ef60_bl_ops, &props);
 }
 
+/*
+ * The Pantech bootloader stops the MDP timing engine before it jumps to the
+ * kernel (INTF timing engine reads 0 at mdp5 probe, MDSS GDSC still on) but
+ * leaves the panel initialised with the backlight enabled. Until the display
+ * driver restarts the video stream (about 3 s into the boot) the lit panel
+ * shows an undriven picture: the blue flash at boot. Turn BL_EN off as early
+ * as the GPIO controller is available; the panel driver turns it back on with
+ * the first frame. Only the backlight enable line is touched: no panel power,
+ * reset or init sequence.
+ */
+static bool ef60_bl_on_at_boot;
+
+static int __init ef60_early_backlight_off(void)
+{
+	struct device_node *np;
+	struct gpio_desc *bl;
+	int v;
+
+	if (!of_machine_is_compatible("pantech,ef60"))
+		return 0;
+	np = of_find_compatible_node(NULL, NULL, "pantech,ef60-r63311");
+	if (!np)
+		return 0;
+	bl = fwnode_gpiod_get_index(of_fwnode_handle(np), "backlight-enable", 0,
+				    GPIOD_ASIS, "ef60-bl-early");
+	of_node_put(np);
+	if (IS_ERR(bl)) {
+		pr_info("ef60 panel: early backlight check skipped (%ld)\n", PTR_ERR(bl));
+		return 0;
+	}
+	v = gpiod_get_value_cansleep(bl);
+	if (v > 0) {
+		ef60_bl_on_at_boot = true;
+		gpiod_direction_output(bl, 0);
+	}
+	pr_info("ef60 panel: backlight enable %s at boot%s\n", v > 0 ? "high" : "low",
+		v > 0 ? ", off until the first frame" : "");
+	gpiod_put(bl);
+	return 0;
+}
+fs_initcall(ef60_early_backlight_off);
+
 static int ef60_probe(struct mipi_dsi_device *dsi)
 {
 	struct device *dev = &dsi->dev;
@@ -311,10 +364,21 @@ static int ef60_probe(struct mipi_dsi_device *dsi)
 	if (IS_ERR(ctx->bl_en_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->bl_en_gpio),
 				     "Failed to get backlight-enable-gpios\n");
-	/* the bootloader lit the panel (splash) if the backlight enable is high */
-	ctx->splash_on = ctx->bl_en_gpio && gpiod_get_value_cansleep(ctx->bl_en_gpio) > 0 &&
+	/*
+	 * The bootloader lit the panel (splash) if the backlight enable is
+	 * high, or was high when the early initcall below turned it off.
+	 */
+	ctx->splash_on = ctx->bl_en_gpio &&
+			 (ef60_bl_on_at_boot ||
+			  gpiod_get_value_cansleep(ctx->bl_en_gpio) > 0) &&
 			 gpiod_get_value_cansleep(ctx->reset_gpio) == 0;
 	dev_info(dev, "ef60 panel: bootloader splash %s\n", ctx->splash_on ? "on" : "off");
+	/*
+	 * No picture is being sent to the panel at this point (the bootloader
+	 * stopped the timing engine): keep it dark until the first frame.
+	 */
+	if (ctx->splash_on && gpiod_get_value_cansleep(ctx->bl_en_gpio) > 0)
+		gpiod_direction_output(ctx->bl_en_gpio, 0);
 
 	ctx->dsi = dsi;
 	mipi_dsi_set_drvdata(dsi, ctx);
