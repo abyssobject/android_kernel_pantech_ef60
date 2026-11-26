@@ -9,6 +9,7 @@
 #define pr_fmt(fmt)	"UDC core: " fmt
 
 #include <linux/kernel.h>
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/device.h>
 #include <linux/list.h>
@@ -1141,10 +1142,48 @@ static void usb_gadget_state_work(struct work_struct *work)
  */
 static struct wakeup_source *ef60_usb_ws;
 
+
+/*
+ * ef60 self-heal: on 11-26 the phone dropped off the host after an hour with
+ * the system still running, and only replugging the cable could bring it
+ * back. Every 30 s look at the gadget: attached (VBUS) but neither configured
+ * nor bus-suspended for two checks in a row -> drop and raise the pull-up so
+ * the host enumerates again.
+ */
+static struct usb_gadget *ef60_gadget;
+static unsigned int ef60_usb_bad;
+static void ef60_usb_heal(struct work_struct *work);
+static DECLARE_DELAYED_WORK(ef60_usb_heal_work, ef60_usb_heal);
+
+static void ef60_usb_heal(struct work_struct *work)
+{
+	struct usb_gadget *g = READ_ONCE(ef60_gadget);
+
+	if (g) {
+		enum usb_device_state st = g->state;
+
+		if (st != USB_STATE_NOTATTACHED && st != USB_STATE_SUSPENDED &&
+		    st != USB_STATE_CONFIGURED) {
+			if (++ef60_usb_bad >= 2) {
+				ef60_usb_bad = 0;
+				dev_warn(&g->dev, "ef60: attached but not configured (state %d), reconnecting\n", st);
+				usb_gadget_disconnect(g);
+				msleep(500);
+				usb_gadget_connect(g);
+			}
+		} else {
+			ef60_usb_bad = 0;
+		}
+	}
+	schedule_delayed_work(&ef60_usb_heal_work, 30 * HZ);
+}
+
 static int __init ef60_usb_ws_init(void)
 {
-	if (of_machine_is_compatible("pantech,ef60"))
+	if (of_machine_is_compatible("pantech,ef60")) {
 		ef60_usb_ws = wakeup_source_register(NULL, "ef60-usb-gadget");
+		schedule_delayed_work(&ef60_usb_heal_work, 60 * HZ);
+	}
 	return 0;
 }
 subsys_initcall(ef60_usb_ws_init);
@@ -1155,10 +1194,17 @@ void usb_gadget_set_state(struct usb_gadget *gadget,
 	unsigned long flags;
 
 	if (ef60_usb_ws) {
-		if (state == USB_STATE_ADDRESS || state == USB_STATE_CONFIGURED)
+		/* awake whenever the cable is attached and the bus is not suspended */
+		if (state != USB_STATE_NOTATTACHED && state != USB_STATE_SUSPENDED)
 			__pm_stay_awake(ef60_usb_ws);
 		else
 			__pm_relax(ef60_usb_ws);
+		if (READ_ONCE(ef60_gadget) != gadget) {
+			WRITE_ONCE(ef60_gadget, gadget);
+			dev_info(&gadget->dev, "ef60: usb self-heal watching this gadget\n");
+		}
+		if (state == USB_STATE_NOTATTACHED || state == USB_STATE_SUSPENDED)
+			pr_info("ef60 usb: gadget state %d\n", state);
 	}
 
 	spin_lock_irqsave(&gadget->state_lock, flags);
