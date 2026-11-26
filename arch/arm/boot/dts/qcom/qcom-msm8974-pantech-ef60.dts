@@ -670,8 +670,14 @@
 		};
 	};
 
+	/*
+	 * Stock board-8974-gpiomux.c: gpio25 = FUEL_I2C_SDA, gpio26 =
+	 * FUEL_I2C_SCL (MAX17058). gpio19/20 are the camera CCI_I2C0 pins and
+	 * have no blsp_i2c5 function ("invalid group gpio19 for function
+	 * blsp_i2c5" at boot, fuel gauge unreachable).
+	 */
 	blsp1_i2c5_pins: blsp1-i2c5-default-state {
-		pins = "gpio19", "gpio20";
+		pins = "gpio25", "gpio26";
 		function = "blsp_i2c5";
 		drive-strength = <2>;
 		bias-disable;
