@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ef60 A/B baseline for the boot-time blue flash: the GPU DT with the old
+ * MMSS AXI ordering (assigned-clock-rates on MDSS, applied at its probe
+ * with no consumer holding the clock; no qcom,axi-clk-rate on the MDP).
+ * Same kernel binary as the current GPU image, so the "takeover:" line of
+ * mdp5_init can be compared between the two orderings.
+ */
+#include "qcom-msm8974-pantech-ef60-gpu.dts"
+
+&mdss {
+	assigned-clocks = <&mmcc MMSS_AXI_CLK_SRC>;
+	assigned-clock-rates = <291750000>;
+};
+
+&mdp {
+	/delete-property/ qcom,axi-clk-rate;
+};
