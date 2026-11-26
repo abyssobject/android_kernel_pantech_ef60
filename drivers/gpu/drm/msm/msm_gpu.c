@@ -921,17 +921,18 @@ int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 	 * duration, as it takes two iterations of the hangcheck handler
 	 * to detect a hang.
 	 */
-	if (funcs->progress)
-		priv->hangcheck_period /= 2;
-	else if (of_machine_is_compatible("pantech,ef60"))
+	if (of_machine_is_compatible("pantech,ef60"))
 		/*
-		 * ef60 (Adreno 330): without progress detection a single long
-		 * job (first-use shader work, large composition) passed the
-		 * 500 ms period and the forced recovery corrupted SurfaceFlinger
-		 * buffers; with 5 s no false lockups were seen. Real hangs are
-		 * still recovered, only later.
+		 * ef60 (Adreno 330): a single long job (first-use shader work,
+		 * large composition) passed the 500 ms period and the forced
+		 * recovery corrupted SurfaceFlinger buffers; with 5 s no false
+		 * lockups were seen. With a3xx progress detection a stalled CP
+		 * is still caught after 1.5-3 s, while a job whose CP keeps
+		 * moving gets (1 + PROGRESS_RETRIES) periods = 6 s.
 		 */
-		priv->hangcheck_period = 3000;
+		priv->hangcheck_period = funcs->progress ? 1500 : 3000;
+	else if (funcs->progress)
+		priv->hangcheck_period /= 2;
 
 	timer_setup(&gpu->hangcheck_timer, hangcheck_handler, 0);
 

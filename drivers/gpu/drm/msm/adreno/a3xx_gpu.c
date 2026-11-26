@@ -540,6 +540,31 @@ static u32 a3xx_get_rptr(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
 	return ring->memptrs->rptr;
 }
 
+/*
+ * Hangcheck progress detection (as a6xx_progress): the CP has moved if the
+ * ringbuffer read pointer or the IB1/IB2 fetch position changed since the
+ * last hangcheck tick. Only called by hangcheck while work is pending, so
+ * the GPU is powered. Read-only register access.
+ */
+static bool a3xx_progress(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
+{
+	struct msm_cp_state cp_state;
+	bool progress;
+
+	cp_state = (struct msm_cp_state) {
+		.ib1_base = ((u64)gpu_read(gpu, REG_AXXX_CP_RB_RPTR) << 32) |
+			    gpu_read(gpu, REG_AXXX_CP_IB1_BASE),
+		.ib2_base = gpu_read(gpu, REG_AXXX_CP_IB2_BASE),
+		.ib1_rem  = gpu_read(gpu, REG_AXXX_CP_IB1_BUFSZ),
+		.ib2_rem  = gpu_read(gpu, REG_AXXX_CP_IB2_BUFSZ),
+	};
+
+	progress = !!memcmp(&cp_state, &ring->last_cp_state, sizeof(cp_state));
+	ring->last_cp_state = cp_state;
+
+	return progress;
+}
+
 static struct msm_gpu *a3xx_gpu_init(struct drm_device *dev)
 {
 	struct a3xx_gpu *a3xx_gpu = NULL;
@@ -634,6 +659,7 @@ const struct adreno_gpu_funcs a3xx_gpu_funcs = {
 		.gpu_state_put = adreno_gpu_state_put,
 		.create_vm = adreno_create_vm,
 		.get_rptr = a3xx_get_rptr,
+		.progress = a3xx_progress,
 	},
 	.init = a3xx_gpu_init,
 };
