@@ -11,6 +11,18 @@
  */
 #include "qcom-msm8974-pantech-ef60.dts"
 
+/ {
+	/*
+	 * Diagnostic VDD_GFX corner vote (drivers/pmdomain/qcom/ef60_gx_vote.c),
+	 * bound by hand after boot only; vendor init corner 3 = SVS SOC.
+	 */
+	ef60-gx-vote {
+		compatible = "pantech,ef60-gx-vote-manual";
+		pantech,gx-domain = <&rpmpd MSM8974_VDDGFX>;
+		pantech,gx-level = <3>;
+	};
+};
+
 &soc {
 	gpu_iommu: iommu@fdb10000 {
 		compatible = "qcom,msm8974-gpu-iommu";
