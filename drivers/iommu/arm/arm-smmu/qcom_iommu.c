@@ -238,16 +238,29 @@ static void qcom_iommu_tlb_inv_range_nosync(unsigned long iova, size_t size,
 	unsigned i, reg;
 
 	reg = leaf ? ARM_SMMU_CB_S1_TLBIVAL : ARM_SMMU_CB_S1_TLBIVA;
+	/*
+	 * MSM8974 QSMMUs implement the SMMUv1 TLB operations only; the vendor
+	 * driver (msm_iommu-v1.c) invalidates with TLBIVA. A TLBIVAL write is
+	 * not guaranteed to do anything there, leaving stale translations of
+	 * unmapped buffers behind (no fault, wrong data).
+	 */
+	if (qcom_domain->iommu && qcom_domain->iommu->cfg)
+		reg = ARM_SMMU_CB_S1_TLBIVA;
 
 	for (i = 0; i < fwspec->num_ids; i++) {
 		struct qcom_iommu_ctx *ctx = to_ctx(qcom_domain, fwspec->ids[i]);
+		/*
+		 * Start from the caller's IOVA for every context bank: the
+		 * loop used to advance the shared iova, so with two contexts
+		 * (GPU USER + PRIV) the second one invalidated the wrong range
+		 * with both ASIDs or'ed in.
+		 */
+		unsigned long va = ((iova >> 12) << 12) | ctx->asid;
 		size_t s = size;
 
-		iova = (iova >> 12) << 12;
-		iova |= ctx->asid;
 		do {
-			iommu_writel(ctx, reg, iova);
-			iova += granule;
+			iommu_writel(ctx, reg, va);
+			va += granule;
 		} while (s -= granule);
 	}
 }
