@@ -799,6 +799,16 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
 		int i;
 
 		pm_runtime_get_sync(&pdev->dev);
+		/*
+		 * Diagnostic (read-only): what the bootloader left behind. A set
+		 * INTFn_UNDER_RUN bit here means the splash underran before this
+		 * driver took over; the underflow colour is what was shown then.
+		 */
+		DRM_DEV_INFO(&pdev->dev,
+			     "takeover: intr status %08x, intf1 underflow colour %08x, timing engine %u\n",
+			     mdp5_read(mdp5_kms, REG_MDP5_INTR_STATUS),
+			     mdp5_read(mdp5_kms, REG_MDP5_INTF_UNDERFLOW_COLOR(1)),
+			     mdp5_read(mdp5_kms, REG_MDP5_INTF_TIMING_ENGINE_EN(1)));
 		for (i = 0; i < MDP5_INTF_NUM_MAX; i++) {
 			if (!config->hw->intf.base[i] ||
 			    mdp5_cfg_intf_is_virtual(config->hw->intf.connect[i]))
