@@ -141,6 +141,15 @@ config ARM_MEDIATEK_CPUFREQ_HW
 	  The driver implements the cpufreq interface for this HW engine.
 	  Say Y if you want to support CPUFreq HW.
 
+config ARM_EF60_KRAIT_CPUFREQ
+	bool "Pantech ef60 (MSM8974) Krait CPUFreq"
+	depends on ARCH_QCOM && ARM
+	select KRAIT_L2_ACCESSORS
+	help
+	  CPU frequency scaling for the Pantech IM-A900 following the stock
+	  kernel's HFPLL and clock mux procedure. The CPU rail voltage is
+	  not changed.
+
 config ARM_QCOM_CPUFREQ_NVMEM
 	tristate "Qualcomm nvmem based CPUFreq"
 	depends on ARCH_QCOM || COMPILE_TEST
