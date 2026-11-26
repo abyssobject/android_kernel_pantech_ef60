@@ -17,6 +17,8 @@
 #include <linux/dma-mapping.h>
 #include <linux/sched/task_stack.h>
 #include <linux/workqueue.h>
+#include <linux/of.h>
+#include <linux/pm_wakeup.h>
 
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
@@ -1130,10 +1132,34 @@ static void usb_gadget_state_work(struct work_struct *work)
 		sysfs_notify(&udc->dev.kobj, NULL, "state");
 }
 
+/*
+ * ef60 (Pantech IM-A900): the vendor kernel's Android gadget keeps the phone
+ * awake while a USB host has it configured. Without that, autosleep suspends
+ * the phone as soon as the screen turns off and it drops off the bus (no adb,
+ * no MTP, unattended tests lose the device). Hold a wakeup source while the
+ * gadget is addressed/configured and release it on disconnect or bus suspend.
+ */
+static struct wakeup_source *ef60_usb_ws;
+
+static int __init ef60_usb_ws_init(void)
+{
+	if (of_machine_is_compatible("pantech,ef60"))
+		ef60_usb_ws = wakeup_source_register(NULL, "ef60-usb-gadget");
+	return 0;
+}
+subsys_initcall(ef60_usb_ws_init);
+
 void usb_gadget_set_state(struct usb_gadget *gadget,
 		enum usb_device_state state)
 {
 	unsigned long flags;
+
+	if (ef60_usb_ws) {
+		if (state == USB_STATE_ADDRESS || state == USB_STATE_CONFIGURED)
+			__pm_stay_awake(ef60_usb_ws);
+		else
+			__pm_relax(ef60_usb_ws);
+	}
 
 	spin_lock_irqsave(&gadget->state_lock, flags);
 	gadget->state = state;
