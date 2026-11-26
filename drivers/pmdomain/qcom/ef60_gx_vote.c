@@ -18,6 +18,9 @@
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 
+/* set once the "ef60-cx-vote" node holds CX at NORMAL or above (read by ef60-krait-cpufreq) */
+bool ef60_cx_nominal_voted;
+
 static int ef60_gx_vote_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -43,6 +46,13 @@ static int ef60_gx_vote_probe(struct platform_device *pdev)
 		return ret;
 	}
 	ret = dev_pm_genpd_set_performance_state(dev, level);
+	if (of_node_name_eq(dev->of_node, "ef60-cx-vote")) {
+		/* CX for the Krait HFPLLs: stock needs NORMAL (level 4) above 998.4 MHz */
+		dev_info(dev, "ef60: VDD_CX corner vote on, level %u (ret %d)\n", level, ret);
+		if (!ret && level >= 4)
+			WRITE_ONCE(ef60_cx_nominal_voted, true);
+		return 0;
+	}
 	dev_info(dev, "ef60: VDD_GFX corner vote on, level %u (ret %d)\n", level, ret);
 	return 0;
 }
@@ -79,16 +89,14 @@ static void ef60_gx_vote_auto(struct work_struct *work)
 	struct platform_device *pdev;
 	int ret;
 
-	np = of_find_compatible_node(NULL, NULL, "pantech,ef60-gx-vote-manual");
-	if (!np)
-		return;
-	pdev = of_find_device_by_node(np);
-	of_node_put(np);
-	if (!pdev)
-		return;
-	ret = device_driver_attach(&ef60_gx_vote_driver.driver, &pdev->dev);
-	dev_info(&pdev->dev, "ef60: automatic VDD_GFX vote bind: %d\n", ret);
-	put_device(&pdev->dev);
+	for_each_compatible_node(np, NULL, "pantech,ef60-gx-vote-manual") {
+		pdev = of_find_device_by_node(np);
+		if (!pdev)
+			continue;
+		ret = device_driver_attach(&ef60_gx_vote_driver.driver, &pdev->dev);
+		dev_info(&pdev->dev, "ef60: automatic %pOFn bind: %d\n", np, ret);
+		put_device(&pdev->dev);
+	}
 }
 static DECLARE_DELAYED_WORK(ef60_gx_vote_work, ef60_gx_vote_auto);
 

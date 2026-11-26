@@ -21,6 +21,17 @@
 		pantech,gx-domain = <&rpmpd MSM8974_VDDGFX>;
 		pantech,gx-level = <3>;
 	};
+
+	/*
+	 * CX corner for the Krait HFPLLs, same late-bound vote driver. Stock:
+	 * hfpll-dig-supply = pm8841_s2_corner_ao, NORMAL above 998.4 MHz
+	 * (clock-krait-8974.c hfpll_fmax[]); NORMAL is rpmpd level 4.
+	 */
+	ef60-cx-vote {
+		compatible = "pantech,ef60-gx-vote-manual";
+		pantech,gx-domain = <&rpmpd MSM8974_VDDCX_AO>;
+		pantech,gx-level = <4>;
+	};
 };
 
 &soc {

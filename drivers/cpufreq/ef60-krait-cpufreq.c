@@ -71,6 +71,11 @@ static bool enable;
 module_param(enable, bool, 0444);
 static unsigned int max_khz = 960000;
 module_param(max_khz, uint, 0444);
+static unsigned int start_ms = 12000;
+module_param(start_ms, uint, 0444);
+
+/* drivers/pmdomain/qcom/ef60_gx_vote.c */
+extern bool ef60_cx_nominal_voted;
 
 static const phys_addr_t hfpll_phys[NR_KRAIT] = {
 	0xf908a000, 0xf909a000, 0xf90aa000, 0xf90ba000,
@@ -287,11 +292,14 @@ static unsigned int ef60_read_rail_uv(void)
 	return range == 0 ? vset * 5000 : 0;
 }
 
+static void ef60_register(struct work_struct *work);
+static DECLARE_DELAYED_WORK(ef60_register_work, ef60_register);
+
 static int __init ef60_krait_cpufreq_init(void)
 {
 	void __iomem *efuse;
 	u32 e0, e1, speed, pvs, pvs_ver;
-	int i, n = 0;
+	int i;
 
 	if (!of_machine_is_compatible("pantech,ef60"))
 		return 0;
@@ -332,8 +340,20 @@ static int __init ef60_krait_cpufreq_init(void)
 		pr_err("CPU rail voltage unknown, scaling refused\n");
 		return 0;
 	}
-	if (max_khz > HFPLL_SVS_MAX_KHZ) {
-		pr_warn("max_khz %u capped to 960000 (CX corner not handled)\n", max_khz);
+	schedule_delayed_work(&ef60_register_work, msecs_to_jiffies(start_ms));
+	return 0;
+}
+
+/*
+ * Registered late (start_ms) so that the CX corner vote of ef60_gx_vote is
+ * already in place: the HFPLLs need CX at NORMAL above 998.4 MHz.
+ */
+static void ef60_register(struct work_struct *work)
+{
+	int i, n = 0, ret;
+
+	if (max_khz > HFPLL_SVS_MAX_KHZ && !READ_ONCE(ef60_cx_nominal_voted)) {
+		pr_warn("max_khz %u capped to 960000 (no CX NORMAL vote)\n", max_khz);
 		max_khz = 960000;
 	}
 	for (i = 0; i < ARRAY_SIZE(stock_tbl); i++) {
@@ -347,10 +367,12 @@ static int __init ef60_krait_cpufreq_init(void)
 	freq_tbl[n].frequency = CPUFREQ_TABLE_END;
 	if (!n) {
 		pr_err("no stock step fits %u uV, scaling refused\n", rail_uv);
-		return 0;
+		return;
 	}
 	pr_info("%d steps, %u..%u kHz, rail stays at %u uV\n", n,
 		freq_tbl[0].frequency, freq_tbl[n - 1].frequency, rail_uv);
-	return cpufreq_register_driver(&ef60_cpufreq_driver);
+	ret = cpufreq_register_driver(&ef60_cpufreq_driver);
+	if (ret)
+		pr_err("cpufreq_register_driver: %d\n", ret);
 }
 late_initcall(ef60_krait_cpufreq_init);
