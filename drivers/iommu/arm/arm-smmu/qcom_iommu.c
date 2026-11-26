@@ -805,6 +805,34 @@ static void qcom_iommu_iotlb_sync(struct iommu_domain *domain,
 	qcom_iommu_flush_iotlb_all(domain);
 }
 
+/*
+ * MSM8974 QSMMU instances: the vendor driver (msm_iommu-v1.c) invalidates
+ * the TLB after every map as well (msm_iommu_map -> __flush_iotlb_va,
+ * msm_iommu_map_range -> __flush_iotlb). Without it the Adreno 330 took
+ * context faults on freshly mapped buffers (fault: iova=..., flags=0 right
+ * after SurfaceFlinger switched to GPU composition) and then locked up.
+ * Invalidate the context's ASID after a map; nothing to do while the
+ * instance is powered off, its TLB does not survive power collapse.
+ */
+static int qcom_iommu_iotlb_sync_map(struct iommu_domain *domain,
+				     unsigned long iova, size_t size)
+{
+	struct qcom_iommu_domain *qcom_domain = to_qcom_iommu_domain(domain);
+	struct io_pgtable *pgtable;
+
+	/* GPU (OS-managed) instance only: the display path stays untouched */
+	if (!qcom_domain->pgtbl_ops || !qcom_domain->iommu ||
+	    !qcom_domain->iommu->cfg || !qcom_domain->iommu->non_secure)
+		return 0;
+
+	pgtable = container_of(qcom_domain->pgtbl_ops, struct io_pgtable, ops);
+	if (pm_runtime_get_if_active(qcom_domain->iommu->dev) <= 0)
+		return 0;
+	qcom_iommu_tlb_inv_context(pgtable->cookie);
+	pm_runtime_put(qcom_domain->iommu->dev);
+	return 0;
+}
+
 static phys_addr_t qcom_iommu_iova_to_phys(struct iommu_domain *domain,
 					   dma_addr_t iova)
 {
@@ -918,6 +946,7 @@ static const struct iommu_ops qcom_iommu_ops = {
 		.unmap_pages	= qcom_iommu_unmap,
 		.flush_iotlb_all = qcom_iommu_flush_iotlb_all,
 		.iotlb_sync	= qcom_iommu_iotlb_sync,
+		.iotlb_sync_map	= qcom_iommu_iotlb_sync_map,
 		.iova_to_phys	= qcom_iommu_iova_to_phys,
 		.free		= qcom_iommu_domain_free,
 	}
