@@ -58,7 +58,7 @@ static struct platform_driver ef60_gx_vote_driver = {
 	.probe = ef60_gx_vote_probe,
 	.remove = ef60_gx_vote_remove,
 	.driver = {
-		.name = "ef60-gx-vote",
+		.name = "ef60-gxv",	/* differs from the node name: no bind by name match */
 	},
 };
 module_platform_driver(ef60_gx_vote_driver);

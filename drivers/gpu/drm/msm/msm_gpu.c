@@ -78,7 +78,15 @@ static int disable_clk(struct msm_gpu *gpu)
 	 * speed had to be non zero to avoid problems. On newer targets this
 	 * will be rounded down to zero anyway so it all works out.
 	 */
-	if (gpu->core_clk)
+	/*
+	 * ef60 (Adreno 330) runs from a single 200 MHz OPP. Asking the OPP core
+	 * for 27 MHz there still selects that OPP but programs the clock to the
+	 * requested 27 MHz; the next enable_clk() asks for the same OPP, which
+	 * the OPP core skips, so the GPU stayed at 27 MHz (clk_summary) while
+	 * devfreq reported 200 MHz: multi-second frames and hangcheck
+	 * "lockups". The clock is gated here anyway, so keep the OPP rate.
+	 */
+	if (gpu->core_clk && !of_machine_is_compatible("pantech,ef60"))
 		dev_pm_opp_set_rate(&gpu->pdev->dev, 27000000);
 
 	if (gpu->rbbmtimer_clk)
@@ -930,7 +938,7 @@ int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 		 * is still caught after 1.5-3 s, while a job whose CP keeps
 		 * moving gets (1 + PROGRESS_RETRIES) periods = 6 s.
 		 */
-		priv->hangcheck_period = funcs->progress ? 1500 : 3000;
+		priv->hangcheck_period = 3000;
 	else if (funcs->progress)
 		priv->hangcheck_period /= 2;
 
