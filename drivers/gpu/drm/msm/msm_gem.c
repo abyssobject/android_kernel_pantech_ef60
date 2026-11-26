@@ -53,6 +53,7 @@ static void put_iova_spaces(struct drm_gem_object *obj, struct drm_gpuvm *vm,
 static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 {
 	struct msm_context *ctx = file->driver_priv;
+	struct msm_drm_private *priv = obj->dev->dev_private;
 	struct drm_exec exec;
 
 	update_ctx_mem(file, -obj->size);
@@ -72,6 +73,20 @@ static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 	 * is closed (see msm_gem_vm_close())
 	 */
 	if (msm_context_is_vmbind(ctx))
+		return;
+
+	/*
+	 * GPUs without per-process page tables (a2xx-a4xx) hand the global
+	 * gpu->vm to every context (msm_gpu_create_private_vm()). The VMA of a
+	 * buffer shared between processes (dma-buf, e.g. gralloc buffers
+	 * shared by SurfaceFlinger and apps) is then shared too, and userspace
+	 * keeps using the iova it got from MSM_INFO_GET_IOVA. Tearing the VMA
+	 * down because one process closed its handle unmaps the buffer under
+	 * the other contexts: on the ef60 Adreno 330 this gave IOMMU faults
+	 * inside "unmapped" buffers, followed by GPU lockups. Keep the VMA in
+	 * the shared VM; it is torn down when the object is freed.
+	 */
+	if (priv->gpu && ctx->vm == priv->gpu->vm)
 		return;
 
 	/*
