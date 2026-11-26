@@ -70,6 +70,14 @@
  */
 &gpu_opp_table {
 	/delete-node/ opp-320000000;
+	/*
+	 * With the 27 MHz floor, devfreq kept the GPU there under UI load:
+	 * SystemUI frames took 450 ms (median) to 2.9 s, single jobs crossed
+	 * the 500 ms hangcheck period and the forced "recovery" corrupted the
+	 * screen. Run at the stock 200 MHz level only (stock default is the
+	 * 320 MHz level, so this stays below it).
+	 */
+	/delete-node/ opp-27000000;
 };
 
 /* keep a torn last ramoops record readable while debugging hard resets */
