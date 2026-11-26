@@ -20,6 +20,16 @@ struct a3xx_gpu {
 
 	/* if OCMEM is used for GMEM: */
 	struct adreno_ocmem ocmem;
+
+	/*
+	 * Bus votes and the OCMEM allocation are made on the first hw_init
+	 * (first GPU use), not at bind time: on MSM8974 bind runs while the
+	 * bootloader splash is still being scanned out with the bootloader's
+	 * MDP setup, before the display driver has taken over.
+	 */
+	struct icc_path *icc_path;
+	struct icc_path *ocmem_icc_path;
+	bool late_res_done;
 };
 #define to_a3xx_gpu(x) container_of(x, struct a3xx_gpu, base)
 

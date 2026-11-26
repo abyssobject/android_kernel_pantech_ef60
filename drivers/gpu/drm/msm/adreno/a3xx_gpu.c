@@ -120,6 +120,24 @@ static int a3xx_hw_init(struct msm_gpu *gpu)
 
 	DBG("%s", gpu->name);
 
+	if (!a3xx_gpu->late_res_done) {
+		/* if needed, allocate gmem: */
+		if (adreno_is_a330(adreno_gpu) || adreno_is_a305b(adreno_gpu)) {
+			ret = adreno_gpu_ocmem_init(&adreno_gpu->base.pdev->dev,
+						    adreno_gpu, &a3xx_gpu->ocmem);
+			if (ret)
+				return ret;
+		}
+		/*
+		 * Set the ICC path to maximum speed for now by multiplying the
+		 * fastest frequency by the bus width (8).
+		 */
+		icc_set_bw(a3xx_gpu->icc_path, 0, Bps_to_icc(gpu->fast_rate) * 8);
+		icc_set_bw(a3xx_gpu->ocmem_icc_path, 0, Bps_to_icc(gpu->fast_rate) * 8);
+		a3xx_gpu->late_res_done = true;
+		DRM_DEV_INFO(&gpu->pdev->dev, "a3xx: OCMEM and bus votes set at first use\n");
+	}
+
 	if (adreno_is_a305(adreno_gpu)) {
 		/* Set up 16 deep read/write request queues: */
 		gpu_write(gpu, REG_A3XX_VBIF_IN_RD_LIM_CONF0, 0x10101010);
@@ -598,13 +616,7 @@ static struct msm_gpu *a3xx_gpu_init(struct drm_device *dev)
 	if (ret)
 		goto fail;
 
-	/* if needed, allocate gmem: */
-	if (adreno_is_a330(adreno_gpu) || adreno_is_a305b(adreno_gpu)) {
-		ret = adreno_gpu_ocmem_init(&adreno_gpu->base.pdev->dev,
-					    adreno_gpu, &a3xx_gpu->ocmem);
-		if (ret)
-			goto fail;
-	}
+	/* gmem (OCMEM) is allocated on the first hw_init, see a3xx_gpu.h */
 
 	icc_path = devm_of_icc_get(&pdev->dev, "gfx-mem");
 	if (IS_ERR(icc_path)) {
@@ -621,14 +633,9 @@ static struct msm_gpu *a3xx_gpu_init(struct drm_device *dev)
 		ocmem_icc_path = NULL;
 	}
 
-
-	/*
-	 * Set the ICC path to maximum speed for now by multiplying the fastest
-	 * frequency by the bus width (8). We'll want to scale this later on to
-	 * improve battery life.
-	 */
-	icc_set_bw(icc_path, 0, Bps_to_icc(gpu->fast_rate) * 8);
-	icc_set_bw(ocmem_icc_path, 0, Bps_to_icc(gpu->fast_rate) * 8);
+	/* votes are placed on the first hw_init, see a3xx_gpu.h */
+	a3xx_gpu->icc_path = icc_path;
+	a3xx_gpu->ocmem_icc_path = ocmem_icc_path;
 
 	return gpu;
 
