@@ -84,7 +84,11 @@ static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 	 * down because one process closed its handle unmaps the buffer under
 	 * the other contexts: on the ef60 Adreno 330 this gave IOMMU faults
 	 * inside "unmapped" buffers, followed by GPU lockups. Keep the VMA in
-	 * the shared VM; it is torn down when the object is freed.
+	 * the shared VM while any handle (or framebuffer) still refers to the
+	 * object; msm_gem_vma_put() above tears it down when the last one is
+	 * gone. (It cannot be left to the object's release: the VMA's
+	 * drm_gpuvm_bo holds a reference on the object, so the object would
+	 * never be freed.)
 	 */
 	if (priv->gpu && ctx->vm == priv->gpu->vm)
 		return;
@@ -114,15 +118,29 @@ void msm_gem_vma_put(struct drm_gem_object *obj)
 {
 	struct msm_drm_private *priv = obj->dev->dev_private;
 
+	struct drm_exec exec;
+
 	if (atomic_dec_return(&to_msm_bo(obj)->vma_ref))
 		return;
+
+	/*
+	 * Last handle/framebuffer reference is gone. For GPUs that share the
+	 * global gpu->vm between all contexts, this is where the object's VMA
+	 * in that VM goes away (see msm_gem_close()). Wait for the GPU to be
+	 * done with the buffer first, as the per-context close path does.
+	 */
+	if (priv->gpu && priv->gpu->vm && !priv->gpu->funcs->create_private_vm) {
+		dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_BOOKKEEP, false,
+				      MAX_SCHEDULE_TIMEOUT);
+		msm_gem_lock_vm_and_obj(&exec, obj, priv->gpu->vm);
+		put_iova_spaces(obj, priv->gpu->vm, true, "last_close");
+		drm_exec_fini(&exec);     /* drop locks */
+	}
 
 	if (!priv->kms)
 		return;
 
 #ifdef CONFIG_DRM_MSM_KMS
-	struct drm_exec exec;
-
 	msm_gem_lock_vm_and_obj(&exec, obj, priv->kms->vm);
 	put_iova_spaces(obj, priv->kms->vm, true, "vma_put");
 	drm_exec_fini(&exec);     /* drop locks */
