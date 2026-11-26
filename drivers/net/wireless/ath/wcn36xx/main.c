@@ -21,6 +21,8 @@
 #include <linux/platform_device.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/jhash.h>
+#include <linux/init.h>
 #include <linux/rpmsg.h>
 #include <linux/soc/qcom/smem_state.h>
 #include <linux/soc/qcom/wcnss_ctrl.h>
@@ -1619,6 +1621,26 @@ static int wcn36xx_probe(struct platform_device *pdev)
 	} else if (addr) {
 		wcn36xx_info("mac address: %pM\n", addr);
 		SET_IEEE80211_PERM_ADDR(wcn->hw, addr);
+	} else if (of_machine_is_compatible("pantech,ef60")) {
+		/*
+		 * No address from the DT and nothing reads the factory one yet:
+		 * an all-zero address cannot be brought up. Use a stable,
+		 * locally administered address derived from the serial number.
+		 */
+		const char *sn = strstr(saved_command_line, "androidboot.serialno=");
+		u8 mac[ETH_ALEN] = { 0x02, 0xa9, 0x00, 0x00, 0x00, 0x01 };
+
+		if (sn) {
+			u32 h;
+
+			sn += strlen("androidboot.serialno=");
+			h = jhash(sn, strcspn(sn, " "), 0);
+			mac[3] = h >> 16;
+			mac[4] = h >> 8;
+			mac[5] = h;
+		}
+		wcn36xx_info("ef60: no factory mac address, using %pM\n", mac);
+		SET_IEEE80211_PERM_ADDR(wcn->hw, mac);
 	}
 
 	ret = wcn36xx_platform_get_resources(wcn, pdev);
