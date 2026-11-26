@@ -50,6 +50,14 @@
 	 * locked up (hangcheck, ring drain timeout) after the first few fences.
 	 */
 	iommus = <&gpu_iommu 0>, <&gpu_iommu 1>;
+	/*
+	 * GX rail corner vote like the vendor kernel (gdsc_oxili_gx
+	 * parent-supply = pm8841_s4_corner, qcom,init-voltage-corner = <3>
+	 * "SVS SOC"): the GDSC plus the rpmpd VDDGFX corner, which follows
+	 * the OPP required-opps below. Attached by adreno_gpu_init().
+	 */
+	power-domains = <&mmcc OXILICX_GDSC>, <&rpmpd MSM8974_VDDGFX>;
+	power-domain-names = "cx", "gx";
 	status = "okay";
 };
 
@@ -78,6 +86,11 @@
 	 * 320 MHz level, so this stays below it).
 	 */
 	/delete-node/ opp-27000000;
+
+	/* stock init corner of the GX rail (pm8841_s4_corner corner 3, SVS SOC) */
+	opp-200000000 {
+		required-opps = <&rpmpd_opp_svs_soc>;
+	};
 };
 
 /* keep a torn last ramoops record readable while debugging hard resets */

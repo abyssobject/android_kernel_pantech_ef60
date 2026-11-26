@@ -12,6 +12,8 @@
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/kernel.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/of.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/mdt_loader.h>
@@ -1227,6 +1229,38 @@ int adreno_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 			devm_pm_opp_set_clkname(dev, "core_clk");
 		} else
 			devm_pm_opp_set_clkname(dev, "core");
+	}
+
+	/*
+	 * Optional named power domains for GPUs without a GMU: "cx" (the GPU
+	 * GDSC) plus "gx", the GFX rail corner (rpmpd). The corner follows the
+	 * OPP table's required-opps. On MSM8974 the vendor kernel votes the
+	 * same corner through pm8841_s4_corner, the parent supply of the OXILI
+	 * GX GDSC; without any vote the rail sat at whatever RPM chose while
+	 * the GPU ran at 200 MHz. Must happen before the OPP table is added.
+	 */
+	if (adreno_gpu->info->family < ADRENO_6XX_GEN1 &&
+	    of_property_match_string(dev->of_node, "power-domain-names", "gx") >= 0) {
+		static const char * const gx_name[] = { "gx" };
+		static const char * const cx_name[] = { "cx" };
+		const struct dev_pm_domain_attach_data gx_data = {
+			.pd_names = gx_name,
+			.num_pd_names = 1,
+			.pd_flags = PD_FLAG_DEV_LINK_ON | PD_FLAG_REQUIRED_OPP,
+		};
+		const struct dev_pm_domain_attach_data cx_data = {
+			.pd_names = cx_name,
+			.num_pd_names = 1,
+			.pd_flags = PD_FLAG_DEV_LINK_ON,
+		};
+
+		ret = devm_pm_domain_attach_list(dev, &gx_data, NULL);
+		if (ret < 0)
+			return dev_err_probe(dev, ret, "failed to attach gx domain\n");
+		ret = devm_pm_domain_attach_list(dev, &cx_data, NULL);
+		if (ret < 0)
+			return dev_err_probe(dev, ret, "failed to attach cx domain\n");
+		DRM_DEV_INFO(dev, "gx corner domain attached\n");
 	}
 
 	gpu_name = devm_kasprintf(dev, GFP_KERNEL, "%"ADRENO_CHIPID_FMT,
