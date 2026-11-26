@@ -12,6 +12,8 @@
  */
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/workqueue.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -61,7 +63,44 @@ static struct platform_driver ef60_gx_vote_driver = {
 		.name = "ef60-gxv",	/* differs from the node name: no bind by name match */
 	},
 };
-module_platform_driver(ef60_gx_vote_driver);
+/*
+ * Optional automatic vote: ef60_gx_vote.auto_ms=N on the kernel command line
+ * binds the node N ms after late_initcall. Changing the corner while the GPU
+ * is rendering was followed by a GPU hang once, so the vote has to be in
+ * place before the first GPU power up (SurfaceFlinger start, ~30 s), but
+ * well after the display takeover (~3 s). 0 (default) = bind by hand only.
+ */
+static unsigned int auto_ms;
+module_param(auto_ms, uint, 0444);
+
+static void ef60_gx_vote_auto(struct work_struct *work)
+{
+	struct device_node *np;
+	struct platform_device *pdev;
+	int ret;
+
+	np = of_find_compatible_node(NULL, NULL, "pantech,ef60-gx-vote-manual");
+	if (!np)
+		return;
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return;
+	ret = device_driver_attach(&ef60_gx_vote_driver.driver, &pdev->dev);
+	dev_info(&pdev->dev, "ef60: automatic VDD_GFX vote bind: %d\n", ret);
+	put_device(&pdev->dev);
+}
+static DECLARE_DELAYED_WORK(ef60_gx_vote_work, ef60_gx_vote_auto);
+
+static int __init ef60_gx_vote_init(void)
+{
+	int ret = platform_driver_register(&ef60_gx_vote_driver);
+
+	if (!ret && auto_ms)
+		schedule_delayed_work(&ef60_gx_vote_work, msecs_to_jiffies(auto_ms));
+	return ret;
+}
+late_initcall(ef60_gx_vote_init);
 
 MODULE_DESCRIPTION("ef60 diagnostic VDD_GFX corner vote");
 MODULE_LICENSE("GPL");
