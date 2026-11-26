@@ -824,11 +824,13 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
 			if (mdp5_kms->axi_clk &&
 			    !of_property_read_u32(pdev->dev.of_node,
 						  "qcom,axi-clk-rate", &axi_rate)) {
+				unsigned long before = clk_get_rate(mdp5_kms->axi_clk);
 				int r = clk_set_rate(mdp5_kms->axi_clk, axi_rate);
 
 				DRM_DEV_INFO(&pdev->dev,
-					     "bus clock set to %u Hz with clocks on (ret %d, now %lu)\n",
-					     axi_rate, r, clk_get_rate(mdp5_kms->axi_clk));
+					     "bus clock set to %u Hz with clocks on (ret %d, bootloader rate %lu, now %lu)\n",
+					     axi_rate, r, before,
+					     clk_get_rate(mdp5_kms->axi_clk));
 			}
 		}
 		pm_runtime_put_sync(&pdev->dev);
