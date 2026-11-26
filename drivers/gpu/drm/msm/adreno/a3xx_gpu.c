@@ -255,7 +255,17 @@ static int a3xx_hw_init(struct msm_gpu *gpu)
 	/* Turn on hang detection - this spews a lot of useful information
 	 * into the RBBM registers on a hang:
 	 */
-	gpu_write(gpu, REG_A3XX_RBBM_INTERFACE_HANG_INT_CTL, 0x00010fff);
+	/*
+	 * A330v2 (8974v2): the vendor driver (kgsl a3xx_start) uses
+	 * (1 << 31) | 0xFFFF here. With the generic 0x00010fff (4095 GPU
+	 * cycles, ~20 us at 200 MHz) the ef60 Adreno 330 stalled inside
+	 * command buffers at 200 MHz but not at 27 MHz.
+	 */
+	if (adreno_is_a330v2(adreno_gpu))
+		gpu_write(gpu, REG_A3XX_RBBM_INTERFACE_HANG_INT_CTL,
+			  (1 << 31) | 0xffff);
+	else
+		gpu_write(gpu, REG_A3XX_RBBM_INTERFACE_HANG_INT_CTL, 0x00010fff);
 
 	/* Enable 64-byte cacheline size. HW Default is 32-byte (0x000000E0): */
 	gpu_write(gpu, REG_A3XX_UCHE_CACHE_MODE_CONTROL_REG, 0x00000001);
