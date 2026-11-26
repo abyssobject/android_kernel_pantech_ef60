@@ -15,6 +15,7 @@
 #include "qcom-msm8974.dtsi"
 #include "pm8841.dtsi"
 #include "pm8941.dtsi"
+#include <dt-bindings/power/summit,smb347-charger.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 
@@ -273,16 +274,55 @@
 	};
 };
 
-/* BLSP2 QUP5 (i2c@f9967000): SMB349 charger @0x06, ISA1200 haptics @0x48 */
+/*
+ * gpio83 (SDA) / gpio84 (SCL): SMB347 charger @0x06, ISA1200 haptics @0x48.
+ * The stock kernel bit-bangs this bus with the internal pull-ups
+ * (smb347_charger_pantech.c, CONFIG_PANTECH_PMIC_CHARGER_SMB347); there are
+ * no external pull-ups, and the hardware controller (i2c@f9967000) left SDA
+ * low and hung on the 11-27 test, while a GPIO bit-bang read the charger
+ * (reg 0x00 = 0x19, CMD_A 0x81 = charging disabled by the boot loader).
+ */
 &blsp2_i2c5 {
-	status = "okay";
-	clock-frequency = <100000>;
+	status = "disabled";
+};
 
-	/*
-	 * SMB349 has no upstream driver (smb347-charger handles smb345/347/358 only).
-	 * TODO: add smb349 support to smb347-charger.c and describe it here.
-	 */
+&tlmm {
+	smb_i2c_default: smb-i2c-default-state {
+		pins = "gpio83", "gpio84";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+};
 
+/ {
+	i2c-smb {
+		compatible = "i2c-gpio";
+		sda-gpios = <&tlmm 83 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&tlmm 84 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>;	/* ~100 kHz, as stock */
+		pinctrl-names = "default";
+		pinctrl-0 = <&smb_i2c_default>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/*
+		 * Limits stay as programmed in the chip (float 4.34 V, USB500
+		 * mode): no summit,*-limit properties. Stock enables charging
+		 * with CMD_A = 0x83; the driver does the same through
+		 * CMD_A_CHG_ENABLED when USB power is present.
+		 */
+		charger@6 {
+			compatible = "summit,smb347";
+			reg = <0x06>;
+			summit,enable-usb-charging;
+			summit,enable-charge-control = <SMB3XX_CHG_ENABLE_SW>;
+		};
+	};
+};
+
+/* kept for reference; the haptics chip did not answer on the bus (enable line low) */
+&blsp2_i2c5 {
 	haptics@48 {
 		compatible = "imagis,isa1200";
 		reg = <0x48>;
