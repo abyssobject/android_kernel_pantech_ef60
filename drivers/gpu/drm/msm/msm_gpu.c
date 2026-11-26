@@ -13,6 +13,7 @@
 #include "msm_gpu_trace.h"
 //#include "adreno/adreno_gpu.h"
 
+#include <linux/of.h>
 #include <linux/string_helpers.h>
 #include <linux/devcoredump.h>
 #include <linux/sched/task.h>
@@ -922,6 +923,15 @@ int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 	 */
 	if (funcs->progress)
 		priv->hangcheck_period /= 2;
+	else if (of_machine_is_compatible("pantech,ef60"))
+		/*
+		 * ef60 (Adreno 330): without progress detection a single long
+		 * job (first-use shader work, large composition) passed the
+		 * 500 ms period and the forced recovery corrupted SurfaceFlinger
+		 * buffers; with 5 s no false lockups were seen. Real hangs are
+		 * still recovered, only later.
+		 */
+		priv->hangcheck_period = 3000;
 
 	timer_setup(&gpu->hangcheck_timer, hangcheck_handler, 0);
 
