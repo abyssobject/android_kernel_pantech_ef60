@@ -287,6 +287,11 @@ static int gdsc_enable(struct generic_pm_domain *domain)
 	struct gdsc *sc = domain_to_gdsc(domain);
 	int ret;
 
+	/* ef60 boot diagnostic: who powers which GDSC during the splash handoff */
+	if (ktime_get_boottime_seconds() < 20)
+		pr_info("gdsc %s: enable (was %s) by %s\n", sc->pd.name,
+			gdsc_check_status(sc, GDSC_ON) > 0 ? "on" : "off", current->comm);
+
 	if (sc->pwrsts == PWRSTS_ON)
 		return gdsc_deassert_reset(sc);
 
@@ -344,6 +349,12 @@ static int gdsc_disable(struct generic_pm_domain *domain)
 {
 	struct gdsc *sc = domain_to_gdsc(domain);
 	int ret;
+
+	if (ktime_get_boottime_seconds() < 20) {
+		pr_info("gdsc %s: DISABLE by %s\n", sc->pd.name, current->comm);
+		if (!strcmp(sc->pd.name, "mdss"))
+			dump_stack();
+	}
 
 	if (sc->pwrsts == PWRSTS_ON)
 		return gdsc_assert_reset(sc);
@@ -464,6 +475,9 @@ static int gdsc_init(struct gdsc *sc)
 	on = gdsc_check_status(sc, GDSC_ON);
 	if (on < 0)
 		return on;
+
+	pr_info("gdsc %s: %s at registration (left by the bootloader)\n",
+		sc->pd.name, on ? "ON" : "off");
 
 	if (on) {
 		/* The regulator must be on, sync the kernel state */
