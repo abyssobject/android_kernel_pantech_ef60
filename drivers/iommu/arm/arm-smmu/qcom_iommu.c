@@ -25,6 +25,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/sizes.h>
@@ -1177,6 +1178,35 @@ static int qcom_iommu_device_probe(struct platform_device *pdev)
 		ret = qcom_iommu_sec_ptbl_init(dev);
 		if (ret)
 			dev_warn(dev, "secure pg table init failed (%d)\n", ret);
+	}
+
+	/*
+	 * MSM8974 GPU instance: its GDSC (OXILI CX, child of the OXILI GX GDSC)
+	 * sits on VDD_GFX. The vendor kernel only powers it while KGSL holds
+	 * the GX rail corner vote; here the IOMMU is also resumed on its own
+	 * (TLB maintenance on unmap while the GPU is idle), so take the rail
+	 * domain as well: "gx" (rpmpd corner) first, then "cx" (GDSC), at the
+	 * corner given by qcom,gx-level (the vendor init corner).
+	 */
+	if (of_property_match_string(dev->of_node, "power-domain-names", "gx") >= 0) {
+		static const char * const pd_names[] = { "gx", "cx" };
+		const struct dev_pm_domain_attach_data pd_data = {
+			.pd_names = pd_names,
+			.num_pd_names = ARRAY_SIZE(pd_names),
+			.pd_flags = PD_FLAG_DEV_LINK_ON,
+		};
+		struct dev_pm_domain_list *pd_list;
+		u32 level = 0;
+
+		ret = devm_pm_domain_attach_list(dev, &pd_data, &pd_list);
+		if (ret < 0)
+			return dev_err_probe(dev, ret, "failed to attach gx/cx domains\n");
+		if (!of_property_read_u32(dev->of_node, "qcom,gx-level", &level)) {
+			ret = dev_pm_genpd_set_performance_state(pd_list->pd_devs[0], level);
+			if (ret)
+				return dev_err_probe(dev, ret, "failed to set gx level\n");
+		}
+		dev_info(dev, "gx rail domain attached (level %u)\n", level);
 	}
 
 	platform_set_drvdata(pdev, qcom_iommu);

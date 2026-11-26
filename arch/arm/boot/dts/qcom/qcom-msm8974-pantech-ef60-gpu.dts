@@ -24,7 +24,14 @@
 			 <&mmcc OXILICX_AXI_CLK>,
 			 <&mmcc OXILI_GFX3D_CLK>;
 		clock-names = "iface", "bus", "tbu";
-		power-domains = <&mmcc OXILICX_GDSC>;
+		/*
+		 * The GDSC is on VDD_GFX: vote the rail (rpmpd VDDGFX, stock
+		 * init corner SVS SOC) whenever the IOMMU is powered, also when
+		 * it is resumed without the GPU (TLB maintenance on unmap).
+		 */
+		power-domains = <&rpmpd MSM8974_VDDGFX>, <&mmcc OXILICX_GDSC>;
+		power-domain-names = "gx", "cx";
+		qcom,gx-level = <3>;
 
 		/* GFX3D_USER */
 		iommu-ctx@0 {
