@@ -447,6 +447,18 @@
 	};
 };
 
+/*
+ * Battery thermistor. Stock msm-pm8941.dtsi chan@30 "batt_therm":
+ * ratiometric, hw-settle-time index 2 (200 us), no pre-scaling.
+ */
+&pm8941_vadc {
+	channel@30 {
+		reg = <VADC_LR_MUX1_BAT_THERM>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+	};
+};
+
 &pronto {
 	vddmx-supply = <&pm8841_s1>;
 	vddpx-supply = <&pm8941_s3>;

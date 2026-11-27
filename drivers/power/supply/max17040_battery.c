@@ -144,6 +144,13 @@ struct max17040_chip {
 	struct power_supply		*battery;
 	struct chip_data		data;
 	struct iio_channel		*channel_temp;
+	/*
+	 * Optional thermistor table ("pantech,ntc-table-millivolt"): the
+	 * "temp" channel then reports the divider voltage in microvolts and
+	 * entry i is the voltage in mV at (-40 + i) degrees C.
+	 */
+	u32				*ntc_mv;
+	int				ntc_len;
 
 	/* battery capacity */
 	int soc;
@@ -393,6 +400,27 @@ static int max17040_set_property(struct power_supply *psy,
 	return ret;
 }
 
+/* Divider voltage (uV) to 0.1 degC; outside the table: no data, never a guess */
+static int max17040_ntc_temp(struct max17040_chip *chip, int uv, int *temp)
+{
+	const u32 *t = chip->ntc_mv;
+	int mv = uv / 1000;
+	int i;
+
+	if (mv > (int)t[0] || mv < (int)t[chip->ntc_len - 1])
+		return -ENODATA;
+
+	for (i = 1; i < chip->ntc_len - 1; i++)
+		if (mv >= (int)t[i])
+			break;
+
+	*temp = -400 + 10 * (i - 1);
+	if (t[i - 1] > t[i])
+		*temp += 10 * ((int)t[i - 1] - mv) / ((int)t[i - 1] - (int)t[i]);
+
+	return 0;
+}
+
 static int max17040_get_property(struct power_supply *psy,
 			    enum power_supply_property psp,
 			    union power_supply_propval *val)
@@ -432,8 +460,11 @@ static int max17040_get_property(struct power_supply *psy,
 			return -ENODATA;
 
 		ret = iio_read_channel_processed(chip->channel_temp, &val->intval);
-		if (ret)
+		if (ret < 0)
 			return ret;
+
+		if (chip->ntc_mv)
+			return max17040_ntc_temp(chip, val->intval, &val->intval);
 
 		val->intval /= 100; /* Convert from milli- to deci-degree */
 
@@ -510,6 +541,19 @@ static int max17040_probe(struct i2c_client *client)
 					     "failed to get temp\n");
 		else
 			chip->channel_temp = NULL;
+	}
+
+	ret = device_property_count_u32(&client->dev, "pantech,ntc-table-millivolt");
+	if (chip->channel_temp && ret >= 2) {
+		chip->ntc_len = ret;
+		chip->ntc_mv = devm_kcalloc(&client->dev, ret, sizeof(u32), GFP_KERNEL);
+		if (!chip->ntc_mv)
+			return -ENOMEM;
+		ret = device_property_read_u32_array(&client->dev,
+						     "pantech,ntc-table-millivolt",
+						     chip->ntc_mv, chip->ntc_len);
+		if (ret)
+			return ret;
 	}
 
 	chip->battery = devm_power_supply_register(&client->dev,
