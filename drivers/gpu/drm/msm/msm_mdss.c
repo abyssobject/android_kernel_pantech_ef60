@@ -324,6 +324,21 @@ static void msm_mdss_destroy(struct msm_mdss *msm_mdss)
  * panel driver leaves the backlight on.
  */
 bool ef60_splash_video_running;
+
+/*
+ * ef60_mdss_diag=1 on the kernel command line: print the MDSS clock/INTF1
+ * state at the handover points and the 2 s MDP state ticks. Off by default;
+ * the detection of a running boot loader video stream does not depend on it.
+ */
+bool ef60_mdss_diag_verbose;
+static int __init ef60_mdss_diag_setup(char *s)
+{
+	return kstrtobool(s, &ef60_mdss_diag_verbose);
+}
+early_param("ef60_mdss_diag", ef60_mdss_diag_setup);
+#define ef60_diag_info(fmt, ...) \
+	do { if (ef60_mdss_diag_verbose) pr_info(fmt, ##__VA_ARGS__); } while (0)
+
 void ef60_mdss_diag(const char *tag);
 void ef60_mdss_takeover_reset(struct device *mdss_dev);
 
@@ -344,10 +359,10 @@ void ef60_mdss_diag(const char *tag)
 	core = readl_relaxed(cc + 0x231c);
 	byte = readl_relaxed(cc + 0x233c);
 	esc = readl_relaxed(cc + 0x2344);
-	pr_info("ef60 mdss %s: gdsc %08x bcr %08x ahb %08x axi %08x mdp %08x pclk0 %08x byte0 %08x esc0 %08x\n",
+	ef60_diag_info("ef60 mdss %s: gdsc %08x bcr %08x ahb %08x axi %08x mdp %08x pclk0 %08x byte0 %08x esc0 %08x\n",
 		tag, gdscr, readl_relaxed(cc + 0x2300), ahb, axi, core, pclk, byte, esc);
 	/* clock sources: RCG CFG bits 10:8 = source, MMPLL mode bit 0 = output on */
-	pr_info("ef60 mdss %s: mdp rcg cmd %08x cfg %08x, axi rcg cmd %08x cfg %08x, mmpll0 %08x mmpll1 %08x mmpll3 %08x\n",
+	ef60_diag_info("ef60 mdss %s: mdp rcg cmd %08x cfg %08x, axi rcg cmd %08x cfg %08x, mmpll0 %08x mmpll1 %08x mmpll3 %08x\n",
 		tag, readl_relaxed(cc + 0x2040), readl_relaxed(cc + 0x2044),
 		readl_relaxed(cc + 0x5040), readl_relaxed(cc + 0x5044),
 		readl_relaxed(cc + 0x0000), readl_relaxed(cc + 0x0040),
@@ -356,7 +371,7 @@ void ef60_mdss_diag(const char *tag)
 
 	/* CBCR bit 31 = clock off, GDSCR bit 31 = power on: only touch MDSS when it is clocked */
 	if (!(gdscr & BIT(31)) || (ahb & BIT(31)) || (core & BIT(31)) || (axi & BIT(31))) {
-		pr_info("ef60 mdss %s: MDSS not clocked, registers not read\n", tag);
+		ef60_diag_info("ef60 mdss %s: MDSS not clocked, registers not read\n", tag);
 		return;
 	}
 	mdp = ioremap(EF60_MDP, 0x100);
@@ -367,7 +382,7 @@ void ef60_mdss_diag(const char *tag)
 
 		udelay(200);
 		l1 = readl_relaxed(intf + 0xb0);
-		pr_info("ef60 mdss %s: intf1 engine %x underflow colour %08x frame %u line %u->%u, mdp intr en %08x status %08x (underrun %d), dsi ctrl %08x\n",
+		ef60_diag_info("ef60 mdss %s: intf1 engine %x underflow colour %08x frame %u line %u->%u, mdp intr en %08x status %08x (underrun %d), dsi ctrl %08x\n",
 			tag, readl_relaxed(intf), readl_relaxed(intf + 0x48),
 			readl_relaxed(intf + 0xac), l0, l1,
 			readl_relaxed(mdp + 0x10), readl_relaxed(mdp + 0x14),

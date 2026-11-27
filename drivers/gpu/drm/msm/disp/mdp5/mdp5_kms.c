@@ -539,7 +539,10 @@ static void ef60_mdp_dbg(struct work_struct *work)
 
 static void ef60_mdp_dbg_start(struct mdp5_kms *mdp5_kms)
 {
-	if (!of_machine_is_compatible("pantech,ef60"))
+	extern bool ef60_mdss_diag_verbose;
+
+	/* only with ef60_mdss_diag=1 on the kernel command line */
+	if (!ef60_mdss_diag_verbose || !of_machine_is_compatible("pantech,ef60"))
 		return;
 	ef60_dbg_kms = mdp5_kms;
 	INIT_DELAYED_WORK(&ef60_dbg_work, ef60_mdp_dbg);
