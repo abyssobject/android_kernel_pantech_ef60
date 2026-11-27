@@ -332,6 +332,24 @@ static struct backlight_device *ef60_create_backlight(struct mipi_dsi_device *ds
  * reset or init sequence.
  */
 static bool ef60_bl_on_at_boot;
+static struct ef60_r63311 *ef60_splash_ctx;
+
+/* drivers/gpu/drm/msm/msm_mdss.c: the boot loader's video stream is still running */
+extern bool ef60_splash_video_running;
+void ef60_panel_splash_backlight_off(void);
+
+/*
+ * Called by the display driver right before it stops the boot loader's video
+ * stream: the panel must not be lit without a picture. BL_EN only.
+ */
+void ef60_panel_splash_backlight_off(void)
+{
+	struct ef60_r63311 *ctx = ef60_splash_ctx;
+
+	if (ctx && ctx->bl_en_gpio)
+		gpiod_direction_output(ctx->bl_en_gpio, 0);
+}
+EXPORT_SYMBOL_GPL(ef60_panel_splash_backlight_off);
 
 static int __init ef60_early_backlight_off(void)
 {
@@ -354,10 +372,19 @@ static int __init ef60_early_backlight_off(void)
 	v = gpiod_get_value_cansleep(bl);
 	if (v > 0) {
 		ef60_bl_on_at_boot = true;
-		gpiod_direction_output(bl, 0);
+		/*
+		 * 11-27: the boot loader does leave its picture running (the
+		 * timing engine read 0 at the mdp5 probe only because Linux
+		 * had reset the MDSS block by then). While that stream is
+		 * alive and its clocks are held, the backlight stays on; the
+		 * display driver turns it off right before it stops the stream.
+		 */
+		if (!READ_ONCE(ef60_splash_video_running))
+			gpiod_direction_output(bl, 0);
 	}
 	pr_info("ef60 panel: backlight enable %s at boot%s\n", v > 0 ? "high" : "low",
-		v > 0 ? ", off until the first frame" : "");
+		v <= 0 ? "" : READ_ONCE(ef60_splash_video_running) ?
+		", boot loader video running: left on" : ", off until the first frame");
 	gpiod_put(bl);
 	return 0;
 }
@@ -403,8 +430,10 @@ static int ef60_probe(struct mipi_dsi_device *dsi)
 	 * No picture is being sent to the panel at this point (the bootloader
 	 * stopped the timing engine): keep it dark until the first frame.
 	 */
-	if (ctx->splash_on && gpiod_get_value_cansleep(ctx->bl_en_gpio) > 0)
+	if (ctx->splash_on && gpiod_get_value_cansleep(ctx->bl_en_gpio) > 0 &&
+	    !READ_ONCE(ef60_splash_video_running))
 		gpiod_direction_output(ctx->bl_en_gpio, 0);
+	ef60_splash_ctx = ctx;
 
 	ctx->dsi = dsi;
 	mipi_dsi_set_drvdata(dsi, ctx);

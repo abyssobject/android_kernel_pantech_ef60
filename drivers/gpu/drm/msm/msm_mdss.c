@@ -317,6 +317,16 @@ static void msm_mdss_destroy(struct msm_mdss *msm_mdss)
 #define EF60_INTF1		(EF60_MDP + 0x12600)
 #define EF60_DSI0		0xfd922800
 
+/*
+ * Set at core_initcall when the boot loader handed over a running video
+ * stream (continuous splash). While it is set the MDSS block reset is not
+ * done at the MDSS probe but by the MDP5 driver at the takeover, and the
+ * panel driver leaves the backlight on.
+ */
+bool ef60_splash_video_running;
+void ef60_mdss_diag(const char *tag);
+void ef60_mdss_takeover_reset(struct device *mdss_dev);
+
 void ef60_mdss_diag(const char *tag)
 {
 	void __iomem *cc, *mdp, *intf, *dsi;
@@ -356,6 +366,9 @@ void ef60_mdss_diag(const char *tag)
 			readl_relaxed(intf + 0xac), l0, l1,
 			readl_relaxed(mdp + 0x10), readl_relaxed(mdp + 0x14),
 			!!(readl_relaxed(mdp + 0x14) & BIT(26)), readl_relaxed(dsi + 0x04));
+		/* the boot loader's picture is still being sent to the panel */
+		if (!strcmp(tag, "early") && (readl_relaxed(intf) & 1) && l0 != l1)
+			WRITE_ONCE(ef60_splash_video_running, true);
 	}
 	if (mdp)
 		iounmap(mdp);
@@ -372,7 +385,30 @@ static int __init ef60_mdss_diag_early(void)
 }
 core_initcall(ef60_mdss_diag_early);
 
+static int msm_mdss_do_reset(struct device *dev);
+
+/*
+ * ef60 continuous splash: the reset below used to run at the MDSS probe
+ * (about 2.2 s), 0.8 s before the first Linux frame, and cut the boot
+ * loader's picture while the panel stayed lit. The MDP5 driver calls this
+ * right before it programs the hardware, after it stopped the boot loader's
+ * stream at a frame boundary with the backlight off.
+ */
+void ef60_mdss_takeover_reset(struct device *mdss_dev)
+{
+	msm_mdss_do_reset(mdss_dev);
+}
+
 static int msm_mdss_reset(struct device *dev)
+{
+	if (READ_ONCE(ef60_splash_video_running)) {
+		dev_info(dev, "ef60: boot loader video running, MDSS reset deferred to the takeover\n");
+		return 0;
+	}
+	return msm_mdss_do_reset(dev);
+}
+
+static int msm_mdss_do_reset(struct device *dev)
 {
 	struct reset_control *reset;
 

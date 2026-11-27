@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/clk-provider.h>
+#include <linux/clk.h>
 #include <linux/regmap.h>
 
 #include <dt-bindings/clock/qcom,mmcc-msm8974.h>
@@ -2747,10 +2748,60 @@ static void msm8226_clock_override(void)
 	cpp_clk_src.freq_tbl = ftbl_camss_vfe_cpp_clk_msm8226;
 }
 
+/*
+ * ef60 continuous splash: the boot loader leaves the MDP scanning out its
+ * picture, clocked by these branches. Before the display driver holds them
+ * every other consumer's enable/disable pair really gates them (the MDP
+ * IOMMU probe at 2.19 s turned mdss_ahb and mdss_axi off: the MDP could not
+ * fetch the frame any more and the panel showed the boot loader's blue
+ * underflow colour). Take one reference on each branch that is running when
+ * the clock controller registers and keep it until the display driver
+ * releases it at its first CRTC enable. No rate or parent is changed.
+ */
+static struct clk *ef60_splash_clk[4];
+void ef60_mmcc_splash_release(void);
+void ef60_mdss_diag(const char *tag);
+
+void ef60_mmcc_splash_release(void)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(ef60_splash_clk); i++) {
+		if (ef60_splash_clk[i]) {
+			clk_disable_unprepare(ef60_splash_clk[i]);
+			ef60_splash_clk[i] = NULL;
+		}
+	}
+}
+
+static void ef60_mmcc_splash_hold(struct regmap *regmap)
+{
+	static struct clk_branch * const br[] = {
+		&mdss_ahb_clk, &mdss_axi_clk, &mdss_mdp_clk, &mdss_mdp_lut_clk,
+	};
+	unsigned int v, held = 0;
+	int i;
+
+	if (!of_machine_is_compatible("pantech,ef60"))
+		return;
+	for (i = 0; i < ARRAY_SIZE(br); i++) {
+		/* CBCR bit 31: clock is off */
+		if (regmap_read(regmap, br[i]->halt_reg, &v) || (v & BIT(31)))
+			continue;
+		if (!clk_prepare_enable(br[i]->clkr.hw.clk)) {
+			ef60_splash_clk[i] = br[i]->clkr.hw.clk;
+			held |= BIT(i);
+		}
+	}
+	pr_info("ef60 mmcc: splash clock hold, mask %x (ahb axi mdp lut)\n", held);
+	ef60_mdss_diag("after mmcc");
+}
+
 static int mmcc_msm8974_probe(struct platform_device *pdev)
 {
 	struct regmap *regmap;
 	const struct qcom_cc_desc *desc;
+	int ret;
 
 	desc = of_device_get_match_data(&pdev->dev);
 	if (!desc)
@@ -2767,7 +2818,10 @@ static int mmcc_msm8974_probe(struct platform_device *pdev)
 		msm8226_clock_override();
 	}
 
-	return qcom_cc_really_probe(&pdev->dev, desc, regmap);
+	ret = qcom_cc_really_probe(&pdev->dev, desc, regmap);
+	if (!ret)
+		ef60_mmcc_splash_hold(regmap);
+	return ret;
 }
 
 static struct platform_driver mmcc_msm8974_driver = {

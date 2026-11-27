@@ -753,6 +753,58 @@ static int interface_init(struct mdp5_kms *mdp5_kms)
 	return 0;
 }
 
+/* msm_mdss.c, mmcc-msm8974.c, panel-pantech-ef60-r63311.c */
+extern bool ef60_splash_video_running;
+void ef60_mdss_takeover_reset(struct device *mdss_dev);
+void ef60_mmcc_splash_release(void);
+void ef60_panel_splash_backlight_off(void);
+
+/*
+ * ef60 continuous splash takeover. The boot loader's picture has been on the
+ * panel, properly clocked, up to here (clock references held since the clock
+ * controller probe, MDSS reset deferred). End it in order, right before this
+ * driver programs the hardware:
+ *   backlight off -> timing engine off (it stops at the end of the frame)
+ *   -> one frame -> MDSS block reset (the one msm_mdss used to do at probe).
+ * From here the sequence is what it was before; the backlight comes back
+ * with the first Linux frame (drm_panel_enable()).
+ * INTF1 registers by raw offset: the per-SoC offset table is not set up yet.
+ */
+#define EF60_INTF1_OFF		0x12600
+
+static void mdp5_ef60_splash_takeover(struct mdp5_kms *mdp5_kms)
+{
+	struct device *dev = &mdp5_kms->pdev->dev;
+	void __iomem *intf = mdp5_kms->mmio + EF60_INTF1_OFF;
+	u32 st, en;
+
+	if (!of_machine_is_compatible("pantech,ef60") ||
+	    !READ_ONCE(ef60_splash_video_running))
+		return;
+	WRITE_ONCE(ef60_splash_video_running, false);
+
+	if (!mdp5_kms->splash_clk_hold) {
+		/* registers cannot be touched without the clocks: reset only */
+		ef60_mdss_takeover_reset(dev->parent);
+		return;
+	}
+	st = readl(mdp5_kms->mmio + REG_MDP5_INTR_STATUS);
+	en = readl(intf);
+	DRM_DEV_INFO(dev,
+		     "splash takeover: timing engine %u, intr status %08x (intf1 underrun %d), underflow colour %08x, frame %u\n",
+		     en, st, !!(st & MDP5_IRQ_INTF1_UNDER_RUN), readl(intf + 0x48),
+		     readl(intf + 0xac));
+
+	ef60_panel_splash_backlight_off();
+	usleep_range(5000, 6000);
+	/* auxiliary only: anything shown from here on is behind a dark backlight */
+	writel(0, intf + 0x48);		/* underflow colour */
+	writel(0, intf + 0x40);		/* border colour */
+	writel(0, intf);		/* timing engine */
+	msleep(20);
+	ef60_mdss_takeover_reset(dev->parent);
+}
+
 static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
 {
 	struct msm_drm_private *priv = dev->dev_private;
@@ -765,6 +817,9 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
 
 	drm_atomic_private_obj_init(mdp5_kms->dev, &mdp5_kms->glob_state,
 				    &mdp5_global_state_funcs);
+
+	/* ef60: end the boot loader's scanout in order before any clock changes */
+	mdp5_ef60_splash_takeover(mdp5_kms);
 
 	/* we need to set a default rate before enabling.  Set a safe
 	 * rate first, then figure out hw revision, and then set a
@@ -1037,6 +1092,8 @@ void mdp5_kms_release_splash_clocks(struct mdp5_kms *mdp5_kms)
 		return;
 	mdp5_kms->splash_clk_hold = false;
 	mdp5_disable(mdp5_kms);
+	/* the reference taken at the clock controller probe (ef60) */
+	ef60_mmcc_splash_release();
 	DRM_DEV_INFO(&mdp5_kms->pdev->dev, "splash clock hold released\n");
 }
 
