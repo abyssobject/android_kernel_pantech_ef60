@@ -134,7 +134,11 @@ struct isa1200 {
 	int level;
 	bool suspended;
 	bool active;
+	bool vendor_seq;
 };
+
+/* HCTRL5 value the Pantech vendor driver writes to stop the motor (50 %) */
+#define ISA1200_HCTRL5_VENDOR_STOP	0x6b
 
 static const struct regmap_config isa1200_regmap_config = {
 	.reg_bits = 8,
@@ -171,6 +175,25 @@ static void isa1200_start(struct isa1200 *isa)
 		gpiod_multi_set_value_cansleep(isa->enable_gpios, values);
 
 		usleep_range(200, 300);
+	}
+
+	if (isa->vendor_seq) {
+		/*
+		 * Pantech (msm8974 3.4 kernel, drivers/misc/isa1200.c) with an
+		 * external clock in PWM generation mode: HCTRL1 = ext clock,
+		 * HCTRL0 = enable | PWM gen | divider, HCTRL5 = 0xD5 to run and
+		 * 0x6B to stop. SCTRL and HCTRL2..6 keep their reset values.
+		 */
+		hctrl0 = ISA1200_HCTRL0_PWM_GEN_MODE |
+			 __ffs(config->clkdiv / ISA1200_HCTRL0_CLKDIV_128);
+		regmap_write(isa->map, ISA1200_HCTRL1,
+			     ISA1200_HCTRL1_EXT_CLOCK |
+			     ISA1200_HCTRL1_MODE(config->mode));
+		regmap_write(isa->map, ISA1200_HCTRL0,
+			     hctrl0 | ISA1200_HCTRL0_HAP_ENABLE);
+		regmap_write(isa->map, ISA1200_HCTRL5, config->duty);
+		isa->active = true;
+		return;
 	}
 
 	regmap_write(isa->map, ISA1200_SCTRL, config->ldo_voltage);
@@ -237,6 +260,10 @@ static void isa1200_stop(struct isa1200 *isa)
 		state.enabled = false;
 		pwm_apply_might_sleep(isa->pwm, &state);
 	}
+
+	if (isa->vendor_seq)
+		regmap_write(isa->map, ISA1200_HCTRL5,
+			     ISA1200_HCTRL5_VENDOR_STOP);
 
 	regmap_write(isa->map, ISA1200_HCTRL0, 0x00);
 
@@ -337,6 +364,25 @@ static int isa1200_of_probe(struct i2c_client *client)
 
 	if (isa->enable_gpios && isa->enable_gpios->ndescs > ISA1200_EN_PINS_MAX)
 		return dev_err_probe(dev, -EINVAL, "too many enable gpios\n");
+
+	isa->vendor_seq = device_property_read_bool(dev, "pantech,vendor-sequence");
+	if (isa->vendor_seq) {
+		if (!isa->clk)
+			return dev_err_probe(dev, -EINVAL,
+					     "vendor sequence needs a clock\n");
+		config->mode = 0;
+		device_property_read_u32(dev, "imagis,mode", &config->mode);
+		config->clkdiv = ISA1200_HCTRL0_CLKDIV_128;
+		device_property_read_u32(dev, "imagis,clk-div", &config->clkdiv);
+		config->clkdiv = clamp(config->clkdiv, ISA1200_HCTRL0_CLKDIV_128,
+				       ISA1200_HCTRL0_CLKDIV_128 << 3);
+		/* HCTRL5 register value while running */
+		err = device_property_read_u32(dev, "imagis,duty-cycle-ns",
+					       &config->duty);
+		if (err)
+			return dev_err_probe(dev, err, "failed to get duty\n");
+		return 0;
+	}
 
 	ldo_node = device_get_named_child_node(dev, "ldo");
 	if (!ldo_node)

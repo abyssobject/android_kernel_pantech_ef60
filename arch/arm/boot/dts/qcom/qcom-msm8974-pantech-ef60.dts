@@ -320,18 +320,26 @@
 			summit,enable-usb-charging;
 			summit,enable-charge-control = <SMB3XX_CHG_ENABLE_SW>;
 		};
-	};
-};
 
-/* kept for reference; the haptics chip did not answer on the bus (enable line low) */
-&blsp2_i2c5 {
-	haptics@48 {
-		compatible = "imagis,isa1200";
-		reg = <0x48>;
-		vdd-supply = <&pm8941_s3>;
-		vddp-supply = <&pm8941_s3>;
-		control-gpios = <&tlmm 86 GPIO_ACTIVE_HIGH>;
-		/* TODO(verify): downstream uses the PWM/ext-clk mode (mode-ctrl = 2, pwm-div = 256) */
+		/*
+		 * Stock (msm8974-ef60s.dtsi, isa1200@48): chip-en, ext-clk-en,
+		 * need-pwm-clk, mode-ctrl 2 (PWM generation), pwm-div 256,
+		 * hap-en gpio86, vcc_i2c = S3; clock-8974.c: "pwm_clk" =
+		 * div_clk2 (RPM). The vendor driver writes HCTRL1 0x80,
+		 * HCTRL0 0x91, HCTRL5 0xD5 (run) / 0x6B (stop).
+		 */
+		haptics@48 {
+			compatible = "imagis,isa1200";
+			reg = <0x48>;
+			vdd-supply = <&pm8941_s3>;
+			vddp-supply = <&pm8941_s3>;
+			control-gpios = <&tlmm 86 GPIO_ACTIVE_HIGH>;
+			clocks = <&rpmcc RPM_SMD_DIV_CLK2>;
+			pantech,vendor-sequence;
+			imagis,clk-div = <256>;
+			imagis,mode = <0>;
+			imagis,duty-cycle-ns = <0xd5>;
+		};
 	};
 };
 
