@@ -306,6 +306,72 @@ static void msm_mdss_destroy(struct msm_mdss *msm_mdss)
 	irq_set_chained_handler_and_data(irq, NULL, NULL);
 }
 
+/*
+ * ef60 (Pantech IM-A900, MSM8974) read-only diagnostic of the display state
+ * the boot loader left: which MDSS clocks are running, and when they are,
+ * whether INTF1 is still streaming (timing engine, line counter moving),
+ * its underflow colour and the underrun status bit. Nothing is written.
+ */
+#define EF60_MMCC		0xfd8c0000
+#define EF60_MDP		0xfd900100
+#define EF60_INTF1		(EF60_MDP + 0x12600)
+#define EF60_DSI0		0xfd922800
+
+void ef60_mdss_diag(const char *tag)
+{
+	void __iomem *cc, *mdp, *intf, *dsi;
+	u32 gdscr, ahb, axi, core, pclk, byte, esc;
+
+	if (!of_machine_is_compatible("pantech,ef60"))
+		return;
+	cc = ioremap(EF60_MMCC, 0x3000);
+	if (!cc)
+		return;
+	gdscr = readl_relaxed(cc + 0x2304);
+	ahb = readl_relaxed(cc + 0x2308);
+	axi = readl_relaxed(cc + 0x2310);
+	pclk = readl_relaxed(cc + 0x2314);
+	core = readl_relaxed(cc + 0x231c);
+	byte = readl_relaxed(cc + 0x233c);
+	esc = readl_relaxed(cc + 0x2344);
+	pr_info("ef60 mdss %s: gdsc %08x bcr %08x ahb %08x axi %08x mdp %08x pclk0 %08x byte0 %08x esc0 %08x\n",
+		tag, gdscr, readl_relaxed(cc + 0x2300), ahb, axi, core, pclk, byte, esc);
+	iounmap(cc);
+
+	/* CBCR bit 31 = clock off, GDSCR bit 31 = power on: only touch MDSS when it is clocked */
+	if (!(gdscr & BIT(31)) || (ahb & BIT(31)) || (core & BIT(31)) || (axi & BIT(31))) {
+		pr_info("ef60 mdss %s: MDSS not clocked, registers not read\n", tag);
+		return;
+	}
+	mdp = ioremap(EF60_MDP, 0x100);
+	intf = ioremap(EF60_INTF1, 0x100);
+	dsi = ioremap(EF60_DSI0, 0x100);
+	if (mdp && intf && dsi) {
+		u32 l0 = readl_relaxed(intf + 0xb0), l1;
+
+		udelay(200);
+		l1 = readl_relaxed(intf + 0xb0);
+		pr_info("ef60 mdss %s: intf1 engine %x underflow colour %08x frame %u line %u->%u, mdp intr en %08x status %08x (underrun %d), dsi ctrl %08x\n",
+			tag, readl_relaxed(intf), readl_relaxed(intf + 0x48),
+			readl_relaxed(intf + 0xac), l0, l1,
+			readl_relaxed(mdp + 0x10), readl_relaxed(mdp + 0x14),
+			!!(readl_relaxed(mdp + 0x14) & BIT(26)), readl_relaxed(dsi + 0x04));
+	}
+	if (mdp)
+		iounmap(mdp);
+	if (intf)
+		iounmap(intf);
+	if (dsi)
+		iounmap(dsi);
+}
+
+static int __init ef60_mdss_diag_early(void)
+{
+	ef60_mdss_diag("early");
+	return 0;
+}
+core_initcall(ef60_mdss_diag_early);
+
 static int msm_mdss_reset(struct device *dev)
 {
 	struct reset_control *reset;
@@ -319,6 +385,7 @@ static int msm_mdss_reset(struct device *dev)
 				     "failed to acquire mdss reset\n");
 	}
 
+	ef60_mdss_diag("before reset");
 	reset_control_assert(reset);
 	/*
 	 * Tests indicate that reset has to be held for some period of time,
@@ -326,6 +393,7 @@ static int msm_mdss_reset(struct device *dev)
 	 */
 	msleep(20);
 	reset_control_deassert(reset);
+	ef60_mdss_diag("after reset");
 
 	reset_control_put(reset);
 
