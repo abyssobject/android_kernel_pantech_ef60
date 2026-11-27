@@ -341,7 +341,7 @@ static int isa1200_of_probe(struct i2c_client *client)
 	isa->pwm = devm_pwm_get(dev, NULL);
 	if (IS_ERR(isa->pwm)) {
 		err = PTR_ERR(isa->pwm);
-		if (err == -ENODEV || err == -EINVAL)
+		if (err == -ENODEV || err == -EINVAL || err == -ENOENT)
 			isa->pwm = NULL;
 		else
 			return dev_err_probe(dev, err, "getting PWM\n");
