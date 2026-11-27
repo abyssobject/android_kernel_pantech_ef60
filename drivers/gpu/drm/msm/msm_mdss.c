@@ -334,7 +334,7 @@ void ef60_mdss_diag(const char *tag)
 
 	if (!of_machine_is_compatible("pantech,ef60"))
 		return;
-	cc = ioremap(EF60_MMCC, 0x3000);
+	cc = ioremap(EF60_MMCC, 0x6000);
 	if (!cc)
 		return;
 	gdscr = readl_relaxed(cc + 0x2304);
@@ -346,6 +346,12 @@ void ef60_mdss_diag(const char *tag)
 	esc = readl_relaxed(cc + 0x2344);
 	pr_info("ef60 mdss %s: gdsc %08x bcr %08x ahb %08x axi %08x mdp %08x pclk0 %08x byte0 %08x esc0 %08x\n",
 		tag, gdscr, readl_relaxed(cc + 0x2300), ahb, axi, core, pclk, byte, esc);
+	/* clock sources: RCG CFG bits 10:8 = source, MMPLL mode bit 0 = output on */
+	pr_info("ef60 mdss %s: mdp rcg cmd %08x cfg %08x, axi rcg cmd %08x cfg %08x, mmpll0 %08x mmpll1 %08x mmpll3 %08x\n",
+		tag, readl_relaxed(cc + 0x2040), readl_relaxed(cc + 0x2044),
+		readl_relaxed(cc + 0x5040), readl_relaxed(cc + 0x5044),
+		readl_relaxed(cc + 0x0000), readl_relaxed(cc + 0x0040),
+		readl_relaxed(cc + 0x0080));
 	iounmap(cc);
 
 	/* CBCR bit 31 = clock off, GDSCR bit 31 = power on: only touch MDSS when it is clocked */
@@ -369,6 +375,13 @@ void ef60_mdss_diag(const char *tag)
 		/* the boot loader's picture is still being sent to the panel */
 		if (!strcmp(tag, "early") && (readl_relaxed(intf) & 1) && l0 != l1)
 			WRITE_ONCE(ef60_splash_video_running, true);
+		/*
+		 * Clear the latched INTF1 underrun status (the interrupt is not
+		 * enabled) so that the next call shows only what happened since
+		 * this one. Status only; nothing that affects the scanout.
+		 */
+		if (readl_relaxed(mdp + 0x14) & BIT(26))
+			writel_relaxed(BIT(26), mdp + 0x18);
 	}
 	if (mdp)
 		iounmap(mdp);
@@ -386,25 +399,51 @@ static int __init ef60_mdss_diag_early(void)
 core_initcall(ef60_mdss_diag_early);
 
 static int msm_mdss_do_reset(struct device *dev);
+void ef60_panel_splash_backlight_off(void);
 
-/*
- * ef60 continuous splash: the reset below used to run at the MDSS probe
- * (about 2.2 s), 0.8 s before the first Linux frame, and cut the boot
- * loader's picture while the panel stayed lit. The MDP5 driver calls this
- * right before it programs the hardware, after it stopped the boot loader's
- * stream at a frame boundary with the backlight off.
- */
 void ef60_mdss_takeover_reset(struct device *mdss_dev)
 {
 	msm_mdss_do_reset(mdss_dev);
 }
 
+/*
+ * ef60 continuous splash: end the boot loader's scanout in order.
+ *
+ * The boot loader's picture is kept alive from the kernel entry (clock
+ * references taken at the clock controller probe). It cannot survive the
+ * MDP device being created below: its DMA setup attaches the MDP IOMMU
+ * context, and the boot loader's frame buffer fetch (untranslated address)
+ * then faults (11-27: context fault at 2.72 s). So this is the last point
+ * where the picture is still valid: backlight off first, timing engine off
+ * (it stops at the end of the frame), one frame, and then the block reset
+ * that has always been done here. The panel is never lit without a picture;
+ * the backlight comes back with the first Linux frame.
+ */
+static void ef60_splash_stop(struct device *dev)
+{
+	void __iomem *intf;
+
+	if (!READ_ONCE(ef60_splash_video_running))
+		return;
+	WRITE_ONCE(ef60_splash_video_running, false);
+	ef60_mdss_diag("before stop");
+	ef60_panel_splash_backlight_off();
+	usleep_range(5000, 6000);
+	intf = ioremap(EF60_INTF1, 0x100);
+	if (intf) {
+		/* auxiliary: nothing is visible behind the dark backlight */
+		writel_relaxed(0, intf + 0x48);		/* underflow colour */
+		writel_relaxed(0, intf + 0x40);		/* border colour */
+		writel_relaxed(0, intf);		/* timing engine */
+		msleep(20);
+		iounmap(intf);
+	}
+	dev_info(dev, "ef60: boot loader scanout stopped in order (backlight off, timing engine off)\n");
+}
+
 static int msm_mdss_reset(struct device *dev)
 {
-	if (READ_ONCE(ef60_splash_video_running)) {
-		dev_info(dev, "ef60: boot loader video running, MDSS reset deferred to the takeover\n");
-		return 0;
-	}
+	ef60_splash_stop(dev);
 	return msm_mdss_do_reset(dev);
 }
 

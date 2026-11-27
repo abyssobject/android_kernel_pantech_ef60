@@ -2812,8 +2812,10 @@ static int mmcc_msm8974_probe(struct platform_device *pdev)
 		return PTR_ERR(regmap);
 
 	if (desc == &mmcc_msm8974_desc) {
+		ef60_mdss_diag("before mmpll config");
 		clk_pll_configure_sr_hpm_lp(&mmpll1, regmap, &mmpll1_config, true);
 		clk_pll_configure_sr_hpm_lp(&mmpll3, regmap, &mmpll3_config, false);
+		ef60_mdss_diag("after mmpll config");
 	} else {
 		msm8226_clock_override();
 	}

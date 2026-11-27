@@ -345,9 +345,27 @@ void ef60_panel_splash_backlight_off(void);
 void ef60_panel_splash_backlight_off(void)
 {
 	struct ef60_r63311 *ctx = ef60_splash_ctx;
+	struct device_node *np;
+	struct gpio_desc *bl;
 
-	if (ctx && ctx->bl_en_gpio)
-		gpiod_direction_output(ctx->bl_en_gpio, 0);
+	if (ctx) {
+		if (ctx->bl_en_gpio)
+			gpiod_direction_output(ctx->bl_en_gpio, 0);
+		return;
+	}
+	/* the panel has not probed yet: take the line for a moment, as the early check does */
+	np = of_find_compatible_node(NULL, NULL, "pantech,ef60-r63311");
+	if (!np)
+		return;
+	bl = fwnode_gpiod_get_index(of_fwnode_handle(np), "backlight-enable", 0,
+				    GPIOD_ASIS, "ef60-bl-splash");
+	of_node_put(np);
+	if (IS_ERR(bl)) {
+		pr_warn("ef60 panel: splash backlight off failed (%ld)\n", PTR_ERR(bl));
+		return;
+	}
+	gpiod_direction_output(bl, 0);
+	gpiod_put(bl);
 }
 EXPORT_SYMBOL_GPL(ef60_panel_splash_backlight_off);
 
