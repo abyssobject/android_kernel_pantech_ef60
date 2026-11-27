@@ -55,6 +55,12 @@ struct mdp5_smp_state {
 
 	/* released pipes (hw updated at _complete_commit()): */
 	unsigned long released;
+
+	/*
+	 * blocks of released clients whose pipe may still be scanning out;
+	 * not handed to another client before _complete_commit():
+	 */
+	mdp5_smp_state_t pending;
 };
 
 struct mdp5_kms;

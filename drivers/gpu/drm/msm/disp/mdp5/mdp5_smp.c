@@ -84,8 +84,23 @@ static int smp_request_block(struct mdp5_smp *smp,
 		return -ENOSPC;
 	}
 
+	/*
+	 * SMP_ALLOC_* is not double buffered and is written at
+	 * _prepare_commit(), while a pipe released by this (or the previous,
+	 * not yet completed) commit still scans out the current frame. Giving
+	 * its blocks to the new client takes the FIFO away under that pipe:
+	 * INTF underrun. Take such blocks only when nothing else is free.
+	 */
 	for (i = 0; i < nblks; i++) {
-		int blk = find_first_zero_bit(state->state, cnt);
+		DECLARE_BITMAP(busy, MAX_SMP_BLOCKS);
+		int blk;
+
+		bitmap_or(busy, state->state, state->pending, cnt);
+		blk = find_first_zero_bit(busy, cnt);
+		if (blk >= cnt) {
+			blk = find_first_zero_bit(state->state, cnt);
+			clear_bit(blk, state->pending);
+		}
 		set_bit(blk, cs);
 		set_bit(blk, state->state);
 	}
@@ -195,6 +210,9 @@ void mdp5_smp_release(struct mdp5_smp *smp, struct mdp5_smp_state *state,
 	for (i = 0; i < pipe2nclients(pipe); i++) {
 		u32 cid = pipe2client(pipe, i);
 		void *cs = state->client_state[cid];
+
+		/* still scanned out until this commit completes: */
+		bitmap_or(state->pending, state->pending, cs, cnt);
 
 		/* update global state: */
 		bitmap_andnot(state->state, state->state, cs, cnt);
@@ -317,6 +335,7 @@ void mdp5_smp_complete_commit(struct mdp5_smp *smp, struct mdp5_smp_state *state
 	write_smp_fifo_regs(smp);
 
 	state->released = 0;
+	bitmap_zero(state->pending, smp->blk_cnt);
 }
 
 void mdp5_smp_dump(struct mdp5_smp *smp, struct drm_printer *p,
