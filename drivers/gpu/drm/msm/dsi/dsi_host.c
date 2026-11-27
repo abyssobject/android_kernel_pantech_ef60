@@ -2164,6 +2164,10 @@ void msm_dsi_host_unregister(struct mipi_dsi_host *host)
 	}
 }
 
+/* A/B switch: msm.ef60_dsi_live_setrate=1 restores the upstream behaviour */
+static bool ef60_dsi_live_setrate;
+module_param(ef60_dsi_live_setrate, bool, 0644);
+
 int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 				const struct mipi_dsi_msg *msg)
 {
@@ -2181,7 +2185,21 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 	 * mdp clock need to be enabled to receive dsi interrupt
 	 */
 	pm_runtime_get_sync(&msm_host->pdev->dev);
-	cfg_hnd->ops->link_clk_set_rate(msm_host);
+	/*
+	 * While the video stream is running the link clocks already have their
+	 * rates. Setting them again is not a no-op: the requested pixel clock
+	 * (mode clock) is not exactly what the PLL gives, so clk_set_rate()
+	 * does not return early and the clock core calls the RCG's set_rate,
+	 * which rewrites CFG/M/N/D and pulses the update bit of the running
+	 * pixel clock - once for every DCS command (e.g. each backlight
+	 * step). The vendor driver only enables the clocks for a command.
+	 */
+	if (!(msm_host->power_on && msm_host->enabled) || ef60_dsi_live_setrate)
+		cfg_hnd->ops->link_clk_set_rate(msm_host);
+	else
+		pr_info_once("ef60 dsi: command during video, link clock rates left alone (pclk %lu, wanted %lu)\n",
+			     clk_get_rate(msm_host->pixel_clk),
+			     msm_host->pixel_clk_rate);
 	cfg_hnd->ops->link_clk_enable(msm_host);
 
 	/* TODO: vote for bus bandwidth */
