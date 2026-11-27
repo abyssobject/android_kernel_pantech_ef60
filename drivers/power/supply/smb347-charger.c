@@ -1291,7 +1291,7 @@ static int smb347_get_battery_info(struct smb347_charger *smb)
 		supply = smb->usb;
 
 	err = power_supply_get_battery_info(supply, &info);
-	if (err == -ENXIO || err == -ENODEV)
+	if (err == -ENXIO || err == -ENODEV || err == -ENOENT)
 		return 0;
 	if (err)
 		return err;
