@@ -2792,6 +2792,7 @@ static void ef60_mmcc_splash_hold(struct regmap *regmap)
 			ef60_splash_clk[i] = br[i]->clkr.hw.clk;
 			held |= BIT(i);
 		}
+		ef60_mdss_diag(clk_hw_get_name(&br[i]->clkr.hw));
 	}
 	pr_info("ef60 mmcc: splash clock hold, mask %x (ahb axi mdp lut)\n", held);
 	ef60_mdss_diag("after mmcc");
@@ -2821,6 +2822,7 @@ static int mmcc_msm8974_probe(struct platform_device *pdev)
 	}
 
 	ret = qcom_cc_really_probe(&pdev->dev, desc, regmap);
+	ef60_mdss_diag("after cc register");
 	if (!ret)
 		ef60_mmcc_splash_hold(regmap);
 	return ret;

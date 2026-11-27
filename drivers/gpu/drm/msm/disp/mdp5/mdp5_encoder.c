@@ -169,10 +169,19 @@ static void mdp5_vid_encoder_enable(struct drm_encoder *encoder)
 	if (WARN_ON(mdp5_encoder->enabled))
 		return;
 
+	/*
+	 * Flush first, then start the timing engine. The layer setup of this
+	 * commit (pipe, mixer, CTL) is only accumulated until this call writes
+	 * CTL_FLUSH; with the engine started before the flush, the first frame
+	 * was scanned out of an unconfigured data path: one INTF underrun on
+	 * every display enable (errors: 04000000). The vendor driver writes
+	 * CTL_FLUSH and then enables the timing engine (mdss_mdp_display_commit()
+	 * -> mdss_mdp_video_display()).
+	 */
+	mdp5_ctl_commit(ctl, pipeline, mdp_ctl_flush_mask_encoder(intf), true);
 	spin_lock_irqsave(&mdp5_encoder->intf_lock, flags);
 	mdp5_write(mdp5_kms, REG_MDP5_INTF_TIMING_ENGINE_EN(intfn), 1);
 	spin_unlock_irqrestore(&mdp5_encoder->intf_lock, flags);
-	mdp5_ctl_commit(ctl, pipeline, mdp_ctl_flush_mask_encoder(intf), true);
 
 	mdp5_ctl_set_encoder_state(ctl, pipeline, true);
 
