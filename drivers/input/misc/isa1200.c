@@ -186,12 +186,17 @@ static void isa1200_start(struct isa1200 *isa)
 		 */
 		hctrl0 = ISA1200_HCTRL0_PWM_GEN_MODE |
 			 __ffs(config->clkdiv / ISA1200_HCTRL0_CLKDIV_128);
-		regmap_write(isa->map, ISA1200_HCTRL1,
-			     ISA1200_HCTRL1_EXT_CLOCK |
-			     ISA1200_HCTRL1_MODE(config->mode));
-		regmap_write(isa->map, ISA1200_HCTRL0,
-			     hctrl0 | ISA1200_HCTRL0_HAP_ENABLE);
-		regmap_write(isa->map, ISA1200_HCTRL5, config->duty);
+		err = regmap_write(isa->map, ISA1200_HCTRL1,
+				   ISA1200_HCTRL1_EXT_CLOCK |
+				   ISA1200_HCTRL1_MODE(config->mode));
+		if (!err)
+			err = regmap_write(isa->map, ISA1200_HCTRL0,
+					   hctrl0 | ISA1200_HCTRL0_HAP_ENABLE);
+		if (!err)
+			err = regmap_write(isa->map, ISA1200_HCTRL5,
+					   config->duty);
+		if (err)
+			dev_err(dev, "register write failed (%d)\n", err);
 		isa->active = true;
 		return;
 	}
