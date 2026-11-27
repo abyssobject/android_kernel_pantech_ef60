@@ -226,6 +226,8 @@
 			reg = <0x36>;
 			/* stock max17058_battery_pantech.c: soc = raw / 512 */
 			maxim,double-soc;
+			/* charging status comes from the charger (smb347-usb) */
+			power-supplies = <&smb347>;
 		};
 	};
 
@@ -312,7 +314,7 @@
 		 * with CMD_A = 0x83; the driver does the same through
 		 * CMD_A_CHG_ENABLED when USB power is present.
 		 */
-		charger@6 {
+		smb347: charger@6 {
 			compatible = "summit,smb347";
 			reg = <0x06>;
 			summit,enable-usb-charging;
