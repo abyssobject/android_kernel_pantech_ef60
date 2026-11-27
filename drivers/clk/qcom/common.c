@@ -321,6 +321,8 @@ static void qcom_cc_clk_regs_configure(struct device *dev, const struct qcom_cc_
 		data->clk_regs_configure(dev, regmap);
 }
 
+void ef60_mdss_underrun_check(const char *tag);
+
 int qcom_cc_really_probe(struct device *dev,
 			 const struct qcom_cc_desc *desc, struct regmap *regmap)
 {
@@ -418,9 +420,13 @@ int qcom_cc_really_probe(struct device *dev,
 		ret = devm_clk_register_regmap(dev, rclks[i]);
 		if (ret)
 			goto put_rpm;
+		/* ef60 diagnostic: which registration disturbs the boot loader's scanout */
+		ef60_mdss_underrun_check(clk_hw_get_name(&rclks[i]->hw));
 	}
+	ef60_mdss_underrun_check("clock registration done");
 
 	ret = devm_of_clk_add_hw_provider(dev, qcom_cc_clk_hw_get, cc);
+	ef60_mdss_underrun_check("clock provider added");
 	if (ret)
 		goto put_rpm;
 

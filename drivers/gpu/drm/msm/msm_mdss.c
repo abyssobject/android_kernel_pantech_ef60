@@ -391,6 +391,32 @@ void ef60_mdss_diag(const char *tag)
 		iounmap(dsi);
 }
 
+/*
+ * One line only when the latched INTF1 underrun status got set since the last
+ * check (and clear it). Used while the boot loader's video is running.
+ */
+void ef60_mdss_underrun_check(const char *tag);
+void ef60_mdss_underrun_check(const char *tag)
+{
+	static void __iomem *mdp, *intf;
+	u32 st;
+
+	if (!READ_ONCE(ef60_splash_video_running))
+		return;
+	if (!mdp) {
+		mdp = ioremap(EF60_MDP, 0x100);
+		intf = ioremap(EF60_INTF1, 0x100);
+	}
+	if (!mdp || !intf)
+		return;
+	st = readl_relaxed(mdp + 0x14);
+	if (st & BIT(26)) {
+		pr_info("ef60 mdss: INTF1 underrun latched at \"%s\" (frame %u line %u)\n",
+			tag, readl_relaxed(intf + 0xac), readl_relaxed(intf + 0xb0));
+		writel_relaxed(BIT(26), mdp + 0x18);
+	}
+}
+
 static int __init ef60_mdss_diag_early(void)
 {
 	ef60_mdss_diag("early");

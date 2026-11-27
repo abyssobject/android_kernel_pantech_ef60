@@ -486,7 +486,17 @@ static struct clk_rcg2 mdp_clk_src = {
 		.name = "mdp_clk_src",
 		.parent_data = mmcc_xo_mmpll0_dsi_hdmi_gpll0,
 		.num_parents = ARRAY_SIZE(mmcc_xo_mmpll0_dsi_hdmi_gpll0),
-		.ops = &clk_rcg2_shared_ops,
+		/*
+		 * Not clk_rcg2_shared_ops: its init parks the RCG on XO
+		 * (19.2 MHz) at registration. The boot loader hands over a
+		 * running scanout clocked by this RCG (240 MHz from GPLL0 on
+		 * the Pantech ef60); parked, the MDP could not keep up and
+		 * the panel showed the underflow colour until the display
+		 * driver enabled the clock again, more than two seconds later.
+		 * The no_init_park variant leaves the rate as it is at
+		 * registration and still parks on disable.
+		 */
+		.ops = &clk_rcg2_shared_no_init_park_ops,
 	},
 };
 

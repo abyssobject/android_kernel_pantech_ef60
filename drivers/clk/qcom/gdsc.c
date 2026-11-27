@@ -437,6 +437,8 @@ static bool gdsc_get_hwmode(struct generic_pm_domain *domain, struct device *dev
 	return !!(val & HW_CONTROL_MASK);
 }
 
+void ef60_mdss_diag(const char *tag);
+
 static int gdsc_init(struct gdsc *sc)
 {
 	u32 mask, val;
@@ -461,9 +463,14 @@ static int gdsc_init(struct gdsc *sc)
 		sc->en_few_wait_val << EN_FEW_WAIT_SHIFT |
 		sc->clk_dis_wait_val << CLK_DIS_WAIT_SHIFT;
 
+	/* ef60 diagnostic: does this write disturb the boot loader's running scanout? */
+	if (sc->pd.name && !strcmp(sc->pd.name, "mdss"))
+		ef60_mdss_diag("before gdscr write");
 	ret = regmap_update_bits(sc->regmap, sc->gdscr, mask, val);
 	if (ret)
 		return ret;
+	if (sc->pd.name && !strcmp(sc->pd.name, "mdss"))
+		ef60_mdss_diag("after gdscr write");
 
 	/* Force gdsc ON if only ON state is supported */
 	if (sc->pwrsts == PWRSTS_ON) {
