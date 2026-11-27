@@ -146,7 +146,7 @@ struct max17040_chip {
 	struct iio_channel		*channel_temp;
 	/*
 	 * Optional thermistor table ("pantech,ntc-table-millivolt"): the
-	 * "temp" channel then reports the divider voltage in microvolts and
+	 * "temp" channel then reports the divider voltage in millivolts and
 	 * entry i is the voltage in mV at (-40 + i) degrees C.
 	 */
 	u32				*ntc_mv;
@@ -400,11 +400,10 @@ static int max17040_set_property(struct power_supply *psy,
 	return ret;
 }
 
-/* Divider voltage (uV) to 0.1 degC; outside the table: no data, never a guess */
-static int max17040_ntc_temp(struct max17040_chip *chip, int uv, int *temp)
+/* Divider voltage (mV) to 0.1 degC; outside the table: no data, never a guess */
+static int max17040_ntc_temp(struct max17040_chip *chip, int mv, int *temp)
 {
 	const u32 *t = chip->ntc_mv;
-	int mv = uv / 1000;
 	int i;
 
 	if (mv > (int)t[0] || mv < (int)t[chip->ntc_len - 1])
