@@ -326,6 +326,7 @@ void mdp5_smp_prepare_commit(struct mdp5_smp *smp, struct mdp5_smp_state *state)
 void mdp5_smp_complete_commit(struct mdp5_smp *smp, struct mdp5_smp_state *state)
 {
 	enum mdp5_pipe pipe;
+	mdp5_smp_state_t freed;
 
 	for_each_set_bit(pipe, &state->released, sizeof(state->released) * 8) {
 		DBG("release %s", pipe2name(pipe));
@@ -333,6 +334,18 @@ void mdp5_smp_complete_commit(struct mdp5_smp *smp, struct mdp5_smp_state *state
 	}
 
 	write_smp_fifo_regs(smp);
+
+	/*
+	 * The released pipes no longer scan out: give their blocks back in
+	 * the hardware as well. Left assigned, a client that is allocated
+	 * other blocks later owns both sets, and the stale ones are taken
+	 * from it while it scans out as soon as they go to another client.
+	 */
+	bitmap_andnot(freed, state->pending, state->state, smp->blk_cnt);
+	if (!bitmap_empty(freed, smp->blk_cnt)) {
+		update_smp_state(smp, CID_UNUSED, &freed);
+		write_smp_alloc_regs(smp);
+	}
 
 	state->released = 0;
 	bitmap_zero(state->pending, smp->blk_cnt);
