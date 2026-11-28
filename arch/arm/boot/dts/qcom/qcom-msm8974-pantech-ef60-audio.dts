@@ -10,6 +10,10 @@
  */
 #include "qcom-msm8974-pantech-ef60-gpu.dts"
 #include <dt-bindings/soc/qcom,apr.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/clock/qcom,rpmcc.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 
 &soc {
 	slimbam: dma-controller@fe104000 {
@@ -39,12 +43,22 @@
 			#size-cells = <0>;
 
 			/*
+			 * Keep the interface device first: devices are created in this
+			 * order and the codec looks it up as soon as it is on the bus.
+			 */
+			/* vendor qcom,cdc-slim-ifd-elemental-addr = [00 00 a0 00 17 02] */
+			taiko_ifd: ifd@0,0 {
+				compatible = "slim217,a0";
+				reg = <0 0>;
+			};
+
+			/*
 			 * WCD9320 (Taiko). Vendor DT: elemental-addr
 			 * [00 01 a0 00 17 02], qcom,cdc-reset-gpio = <&msmgpio 63 0>,
 			 * buck = 8941_s2 (2.15 V), tx-h/rx-h/vddpx-1 = 8941_s3 (1.8 V),
 			 * a-1p2v/vddcx-1/vddcx-2 = 8941_l1 (1.225 V).
 			 */
-			codec@1,0 {
+			wcd9320: codec@1,0 {
 				compatible = "slim217,a0";
 				reg = <1 0>;
 				reset-gpios = <&tlmm 63 GPIO_ACTIVE_LOW>;
@@ -55,6 +69,14 @@
 				vdd-a-1p2v-supply = <&pm8941_l1>;
 				vddcx-1-supply = <&pm8941_l1>;
 				vddcx-2-supply = <&pm8941_l1>;
+
+				/* vendor "osr_clk": RPM div_clk1 out of PM8941 GPIO 15, 9.6 MHz */
+				clocks = <&rpmcc RPM_SMD_DIV_CLK1>;
+				clock-names = "mclk";
+				pinctrl-0 = <&cdc_mclk_default>;
+				pinctrl-names = "default";
+				slim-ifc-dev = <&taiko_ifd>;
+				#sound-dai-cells = <1>;
 			};
 		};
 	};
@@ -95,6 +117,10 @@
 					#address-cells = <1>;
 					#size-cells = <0>;
 					#sound-dai-cells = <1>;
+
+					dai@0 {
+						reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
+					};
 				};
 			};
 
@@ -106,6 +132,55 @@
 					compatible = "qcom,q6adm-routing";
 					#sound-dai-cells = <0>;
 				};
+			};
+		};
+	};
+};
+
+/*
+ * Vendor gpio@ce00 (PM8941 GPIO 15): output, CMOS, no pull, vin-sel 2
+ * (S3, 1.8 V), out-strength 1 (low), src-sel 2 (special function 1 =
+ * the divided clock).
+ */
+&pm8941_gpios {
+	cdc_mclk_default: cdc-mclk-default-state {
+		pins = "gpio15";
+		function = "func1";
+		output-low;
+		bias-disable;
+		drive-push-pull;
+		power-source = <PM8941_GPIO_S3>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+	};
+};
+
+/ {
+	sound {
+		compatible = "qcom,apq8096-sndcard";
+		model = "ef60";
+		audio-routing = "RX_BIAS", "MCLK";
+
+		mm1-dai-link {
+			link-name = "MultiMedia1";
+
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+			};
+		};
+
+		slim-dai-link {
+			link-name = "SLIM Playback";
+
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_0_RX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing>;
+			};
+
+			codec {
+				sound-dai = <&wcd9320 0>;
 			};
 		};
 	};
