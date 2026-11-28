@@ -2436,6 +2436,13 @@ config SND_SOC_WCD_CLASSH
 config SND_SOC_WCD_COMMON
 	tristate
 
+config SND_SOC_WCD9320
+	tristate "WCD9320 Codec"
+	depends on SLIMBUS
+	select REGMAP_SLIMBUS
+	help
+	  WCD9320 (Taiko) audio codec on SLIMbus, used on MSM8974 phones.
+
 config SND_SOC_WCD9335
 	tristate "WCD9335 Codec"
 	depends on SLIMBUS
