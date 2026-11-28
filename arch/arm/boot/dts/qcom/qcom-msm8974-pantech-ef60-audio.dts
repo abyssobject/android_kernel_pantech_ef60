@@ -70,8 +70,11 @@
 				vddcx-1-supply = <&pm8941_l1>;
 				vddcx-2-supply = <&pm8941_l1>;
 
-				/* vendor "osr_clk": RPM div_clk1 out of PM8941 GPIO 15, 9.6 MHz */
-				clocks = <&rpmcc RPM_SMD_DIV_CLK1>;
+				/*
+				 * vendor "osr_clk": RPM div_clk1 = PM8941 CLK_DIV1, divided
+				 * by 2 (9.6 MHz), out of PM8941 GPIO 15
+				 */
+				clocks = <&pm8941_clkdiv 1>;
 				clock-names = "mclk";
 				pinctrl-0 = <&cdc_mclk_default>;
 				pinctrl-names = "default";
@@ -147,6 +150,7 @@
 		pins = "gpio15";
 		function = "func1";
 		output-low;
+		input-disable;
 		bias-disable;
 		drive-push-pull;
 		power-source = <PM8941_GPIO_S3>;
@@ -183,5 +187,26 @@
 				sound-dai = <&wcd9320 0>;
 			};
 		};
+	};
+};
+
+/*
+ * PM8941 clock dividers (vendor clkdiv@5b00/5c00/5d00, qcom,qpnp-clkdiv).
+ * The vendor DT sets qcom,cxo-div = <2> on the first one; without that the
+ * divider register stays 0 ("no clock") and the codec gets no MCLK. The RPM
+ * resource div_clk1 switches the same divider on, so it is the parent.
+ */
+&pm8941_0 {
+	pm8941_clkdiv: clock-controller@5b00 {
+		compatible = "qcom,spmi-clkdiv";
+		reg = <0x5b00>;
+		#clock-cells = <1>;
+		qcom,num-clkdivs = <3>;
+		clock-output-names = "pm8941_div1", "pm8941_div2", "pm8941_div3";
+		clocks = <&rpmcc RPM_SMD_DIV_CLK1>;
+		clock-names = "xo";
+
+		assigned-clocks = <&pm8941_clkdiv 1>;
+		assigned-clock-rates = <9600000>;
 	};
 };

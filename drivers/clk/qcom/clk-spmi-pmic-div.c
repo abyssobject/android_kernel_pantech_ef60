@@ -251,7 +251,17 @@ static int spmi_pmic_clkdiv_probe(struct platform_device *pdev)
 	init.ops = &clk_spmi_pmic_div_ops;
 
 	for (i = 0, clkdiv = cc->clks; i < nclks; i++) {
-		snprintf(name, sizeof(name), "div_clk%d", i + 1);
+		const char *oname;
+
+		/*
+		 * "div_clk1" is also the name of the RPM clock that gates the
+		 * first divider on MSM8974, so let the DT name the outputs.
+		 */
+		if (!of_property_read_string_index(of_node, "clock-output-names",
+						   i, &oname))
+			strscpy(name, oname, sizeof(name));
+		else
+			snprintf(name, sizeof(name), "div_clk%d", i + 1);
 
 		spin_lock_init(&clkdiv[i].lock);
 		clkdiv[i].base = start + i * 0x100;
