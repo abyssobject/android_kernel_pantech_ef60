@@ -287,12 +287,49 @@
 			enable-gpios = <&tlmm 16 GPIO_ACTIVE_HIGH>;
 			#address-cells = <1>;
 			#size-cells = <0>;
-			/* TODO(verify): channel -> colour mapping, touch-key backlight = ch 4,5 */
+			/*
+			 * Channel map as used by the vendor kernel's user space (stock
+			 * dts: lp5523,max_chan = <9>, lp5523,trg_touchkey-backlight =
+			 * <4 5>, led_current 40 = 4.0 mA, max_current 250; LineageOS
+			 * lights HAL of this phone family): 0 = left green, 1 = left
+			 * blue, 2 = right green, 3 = right blue, 4/5 = touch keys
+			 * (menu/back), 6 = left red, 7 = right red. Channel 8 is a
+			 * "dimming" control of the vendor driver, not known to be an
+			 * LED: left unregistered. Colours not verified by eye.
+			 */
 			/*
 			 * leds-lp55xx-common requires "color" on every channel
 			 * (probe failed with -EINVAL without it). 0 =
 			 * LED_COLOR_ID_WHITE; the LEDs stay off until used.
 			 */
+			led@0 {
+				reg = <0>;
+				color = <2>;
+				chan-name = "rgb-left-green";
+				led-cur = /bits/ 8 <40>;
+				max-cur = /bits/ 8 <250>;
+			};
+			led@1 {
+				reg = <1>;
+				color = <3>;
+				chan-name = "rgb-left-blue";
+				led-cur = /bits/ 8 <40>;
+				max-cur = /bits/ 8 <250>;
+			};
+			led@2 {
+				reg = <2>;
+				color = <2>;
+				chan-name = "rgb-right-green";
+				led-cur = /bits/ 8 <40>;
+				max-cur = /bits/ 8 <250>;
+			};
+			led@3 {
+				reg = <3>;
+				color = <3>;
+				chan-name = "rgb-right-blue";
+				led-cur = /bits/ 8 <40>;
+				max-cur = /bits/ 8 <250>;
+			};
 			led@4 {
 				reg = <4>;
 				color = <0>;
@@ -304,6 +341,20 @@
 				reg = <5>;
 				color = <0>;
 				chan-name = "button-backlight-1";
+				led-cur = /bits/ 8 <40>;
+				max-cur = /bits/ 8 <250>;
+			};
+			led@6 {
+				reg = <6>;
+				color = <1>;
+				chan-name = "rgb-left-red";
+				led-cur = /bits/ 8 <40>;
+				max-cur = /bits/ 8 <250>;
+			};
+			led@7 {
+				reg = <7>;
+				color = <1>;
+				chan-name = "rgb-right-red";
 				led-cur = /bits/ 8 <40>;
 				max-cur = /bits/ 8 <250>;
 			};
