@@ -475,6 +475,7 @@
 		function = "func1";
 		bias-disable;
 		drive-push-pull;
+		output-low;	/* output mode, not inverted (stock qcom,mode = <1>) */
 		power-source = <PM8941_GPIO_S3>;
 		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
 	};
