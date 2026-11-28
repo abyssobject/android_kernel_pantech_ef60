@@ -220,6 +220,69 @@ static void wcd9320_disable_bg(struct snd_soc_component *comp)
 	usleep_range(100, 200);
 }
 
+/* diagnostic: clear the latched SLIMbus port status (no port interrupt handler yet) */
+static struct wcd9320 *wcd9320_diag;
+
+static int wcd9320_clr_port_int_set(const char *val, const struct kernel_param *kp)
+{
+	struct wcd9320 *wcd = wcd9320_diag;
+	unsigned int reg, st;
+
+	if (!wcd || !wcd->if_regmap)
+		return -ENODEV;
+
+	for (reg = 0; reg < 4; reg++) {
+		st = 0;
+		regmap_read(wcd->if_regmap,
+			    WCD9320_SLIM_PGD_PORT_INT_STATUS_RX_0 + reg, &st);
+		regmap_write(wcd->if_regmap,
+			     WCD9320_SLIM_PGD_PORT_INT_CLR_RX_0 + reg, 0xff);
+		dev_info(wcd->dev, "port int status %u was 0x%02x, cleared\n", reg, st);
+	}
+
+	return 0;
+}
+
+static const struct kernel_param_ops wcd9320_clr_port_int_ops = {
+	.set = wcd9320_clr_port_int_set,
+};
+module_param_cb(clr_port_int, &wcd9320_clr_port_int_ops, NULL, 0200);
+
+/*
+ * Diagnostic: run the codec from its internal RC oscillator instead of the
+ * external MCLK (vendor wcd9xxx_enable_clock_block(resmgr, 1) and
+ * wcd9xxx_resmgr_enable_config_mode(resmgr, 1)). Sample rates are only
+ * approximate in this mode.
+ */
+static bool clk_rco;
+module_param(clk_rco, bool, 0644);
+MODULE_PARM_DESC(clk_rco, "clock the codec from its RC oscillator (diagnostic)");
+
+static void wcd9320_enable_rco_block(struct snd_soc_component *comp)
+{
+	WARN_ON(snd_soc_component_read(comp, WCD9320_A_CLK_BUFF_EN2) & BIT(2));
+
+	snd_soc_component_update_bits(comp, WCD9320_A_RC_OSC_FREQ, 0x10, 0x00);
+	/* bandgap mode to fast */
+	snd_soc_component_write(comp, WCD9320_A_BIAS_OSC_BG_CTL, 0x17);
+	usleep_range(5, 10);
+	snd_soc_component_update_bits(comp, WCD9320_A_RC_OSC_FREQ, 0x80, 0x80);
+	snd_soc_component_update_bits(comp, WCD9320_A_RC_OSC_TEST, 0x80, 0x80);
+	usleep_range(10, 20);
+	snd_soc_component_update_bits(comp, WCD9320_A_RC_OSC_TEST, 0x80, 0x00);
+	usleep_range(10000, 10100);
+	snd_soc_component_update_bits(comp, WCD9320_A_CLK_BUFF_EN1, 0x08, 0x08);
+	snd_soc_component_write(comp, WCD9320_A_CLK_BUFF_EN2, 0x02);
+	usleep_range(1000, 1100);
+
+	snd_soc_component_update_bits(comp, WCD9320_A_CLK_BUFF_EN1, 0x01, 0x01);
+	usleep_range(1000, 1200);
+	snd_soc_component_update_bits(comp, WCD9320_A_CLK_BUFF_EN2, 0x02, 0x00);
+	snd_soc_component_update_bits(comp, WCD9320_A_CLK_BUFF_EN2, 0x04, 0x04);
+	snd_soc_component_update_bits(comp, WCD9320_A_CDC_CLK_MCLK_CTL, 0x01, 0x01);
+	usleep_range(50, 60);
+}
+
 /* wcd9xxx_enable_clock_block(resmgr, 0): switch the clock block to MCLK */
 static void wcd9320_enable_mclk_block(struct snd_soc_component *comp)
 {
@@ -277,10 +340,21 @@ static int wcd9320_codec_enable_mclk(struct snd_soc_dapm_widget *w,
 			return ret;
 		}
 		wcd9320_enable_bg_audio(comp);
-		wcd9320_enable_mclk_block(comp);
+		if (clk_rco) {
+			dev_info(wcd->dev, "diagnostic: codec clocked from the RC oscillator\n");
+			wcd9320_enable_rco_block(comp);
+		} else {
+			wcd9320_enable_mclk_block(comp);
+		}
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		wcd9320_disable_clock_block(comp);
+		/* leave RC oscillator mode (vendor enable_config_mode(resmgr, 0)) */
+		if (snd_soc_component_read(comp, WCD9320_A_RC_OSC_FREQ) & 0x80) {
+			snd_soc_component_update_bits(comp, WCD9320_A_CLK_BUFF_EN1, 0x08, 0x00);
+			snd_soc_component_update_bits(comp, WCD9320_A_BIAS_OSC_BG_CTL, 0x01, 0x00);
+			snd_soc_component_update_bits(comp, WCD9320_A_RC_OSC_FREQ, 0x80, 0x00);
+		}
 		wcd9320_disable_bg(comp);
 		clk_disable_unprepare(wcd->mclk);
 		break;
@@ -2010,9 +2084,39 @@ static int wcd9320_get_channel_map(const struct snd_soc_dai *dai,
 	return 0;
 }
 
+/*
+ * Start the SLIMbus stream at trigger time: DAPM has then already switched
+ * on MCLK, the clock block and the RX path (they are powered from the PCM
+ * prepare), which is the vendor order (AIF widget POST_PMU event comes after
+ * the supply widgets). Starting it from .prepare fed the port while the
+ * codec clock was still off.
+ */
+static int wcd9320_dai_trigger(struct snd_pcm_substream *substream, int cmd,
+			       struct snd_soc_dai *dai)
+{
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(dai->component);
+	struct wcd9320_dai_data *dai_data = &wcd->dai[dai->id];
+
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_RESUME:
+	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		return wcd9320_dai_prepare(substream, dai);
+	case SNDRV_PCM_TRIGGER_STOP:
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+		wcd9320_slim_stream_stop(dai_data);
+		break;
+	default:
+		break;
+	}
+
+	return 0;
+}
+
 static const struct snd_soc_dai_ops wcd9320_dai_ops = {
 	.hw_params = wcd9320_hw_params,
-	.prepare = wcd9320_dai_prepare,
+	.trigger = wcd9320_dai_trigger,
 	.hw_free = wcd9320_dai_hw_free,
 	.set_channel_map = wcd9320_set_channel_map,
 	.get_channel_map = wcd9320_get_channel_map,
@@ -2490,6 +2594,7 @@ static int wcd9320_ifc_init(struct wcd9320 *wcd)
 
 	wcd->if_regmap = regmap_init_slimbus(wcd->slim_ifc_dev,
 					     &wcd9320_ifc_regmap_config);
+	wcd9320_diag = wcd;
 	if (IS_ERR(wcd->if_regmap))
 		return dev_err_probe(dev, PTR_ERR(wcd->if_regmap),
 				     "failed to allocate the interface register map\n");

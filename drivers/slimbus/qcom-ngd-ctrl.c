@@ -1018,7 +1018,16 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 		if (txn.msg->num_bytes == 0) {
 			int exp = 0, coef = 0;
 
-			wbuf[txn.msg->num_bytes++] = sdev->laddr;
+			/*
+			 * Only the low five bits are the client number; the
+			 * upper three are the data format of the channel
+			 * (vendor ngd_allocbw(): dataf << 5 | laddr & 0x1f).
+			 * The MSM8974 ADSP takes them as that, so an unmasked
+			 * logical address (0xcb) defines the channel with data
+			 * format 6 instead of "not defined".
+			 */
+			wbuf[txn.msg->num_bytes++] = (port->ch.data_fmt << 5) |
+						     (sdev->laddr & 0x1f);
 			wbuf[txn.msg->num_bytes] = rt->bps >> 2 |
 						   (port->ch.aux_fmt << 6);
 
