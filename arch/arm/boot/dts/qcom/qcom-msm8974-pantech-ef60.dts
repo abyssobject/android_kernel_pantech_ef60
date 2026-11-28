@@ -344,28 +344,6 @@
 			summit,enable-usb-charging;
 			summit,enable-charge-control = <SMB3XX_CHG_ENABLE_SW>;
 		};
-
-		/*
-		 * Stock (msm8974-ef60s.dtsi, isa1200@48): chip-en, ext-clk-en,
-		 * need-pwm-clk, mode-ctrl 2 (PWM generation), pwm-div 256,
-		 * hap-en gpio86, vcc_i2c = S3; clock-8974.c: "pwm_clk" =
-		 * div_clk2 (RPM). The vendor driver writes HCTRL1 0x80,
-		 * HCTRL0 0x91, HCTRL5 0xD5 (run) / 0x6B (stop).
-		 */
-		haptics@48 {
-			compatible = "imagis,isa1200";
-			reg = <0x48>;
-			vdd-supply = <&pm8941_s3>;
-			vddp-supply = <&pm8941_s3>;
-			control-gpios = <&tlmm 86 GPIO_ACTIVE_HIGH>;
-			clocks = <&rpmcc RPM_SMD_DIV_CLK2>;
-			pinctrl-names = "default";
-			pinctrl-0 = <&haptics_clk_pin>;
-			pantech,vendor-sequence;
-			imagis,clk-div = <256>;
-			imagis,mode = <0>;
-			imagis,duty-cycle-ns = <0xd5>;
-		};
 	};
 };
 
@@ -464,22 +442,17 @@
 	pantech,dsi-clk-pre-post = /bits/ 8 <0x36 0x1e>;
 };
 
-&pm8941_gpios {
-	/*
-	 * Haptics clock to the ISA1200. Stock msm8974-ef60s.dtsi gpio@ce00
-	 * (GPIO 15): digital output, CMOS, no pull, VIN2, low strength,
-	 * src-sel 2 (special function 1), enabled.
-	 */
-	haptics_clk_pin: haptics-clk-state {
-		pins = "gpio15";
-		function = "func1";
-		bias-disable;
-		drive-push-pull;
-		output-low;	/* output mode, not inverted (stock qcom,mode = <1>) */
-		power-source = <PM8941_GPIO_S3>;
-		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
-	};
+/*
+ * Vibration motor: PM8941 vibrator output. The device tree of the vendor kernel that ran on this
+ * phone (TWRP image, model "Pantech EF60S/EF61K/EF62L") has qcom,pm8941@1 / qcom,vib@c000
+ * (qcom,qpnp-vibrator) enabled with qcom,vib-vtg-level-mV = 3100, which is also the maximum the
+ * mainline driver uses. Its isa1200@48 node is a leftover: nothing answers at 0x48 (-ENXIO).
+ */
+&pm8941_vib {
+	status = "okay";
+};
 
+&pm8941_gpios {
 	gpio_keys_pin_a: gpio-keys-active-state {
 		pins = "gpio2", "gpio5", "gpio7";
 		function = "normal";
