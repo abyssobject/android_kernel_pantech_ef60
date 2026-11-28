@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * WCD9320 ("Taiko") audio codec on SLIMbus, playback (RX) path.
+ * WCD9320 ("Taiko") audio codec on SLIMbus: playback (RX) path and a
+ * minimal capture (TX) path for the analog microphones.
  *
  * Ported from the vendor msm-3.4 kernel:
  *   sound/soc/codecs/wcd9320.c		(taiko_*)
@@ -16,8 +17,10 @@
  * Only Taiko 2.0 parts are supported (chip id minor 0x0001).
  *
  * TODO (not ported yet):
- *  - capture/TX path, micbias, LDO_H, DMIC, AUX PGA, IIR sidetone
- *  - MBHC / headset detection, HPH impedance detection
+ *  - DMIC, AUX PGA, IIR sidetone, RX mixer loopback to the SLIM TX ports
+ *  - AIF2/AIF3 capture DAIs, 24 bit capture
+ *  - MBHC / headset detection (and with it the "MIC BIAS2 headset only"
+ *    handling and the standalone micbias widgets), HPH impedance detection
  *  - ANC, MAD, VI feedback (AIF4), companders (COMPx Switch)
  *  - interrupts (SLIMbus port over/underflow, PA OCP), SSR / re-enumeration
  *  - AIF2/AIF3 playback DAIs, the RC oscillator clock source
@@ -36,6 +39,8 @@
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/slimbus.h>
+#include <linux/string.h>
+#include <linux/workqueue.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -59,6 +64,14 @@
 		       SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_48000 |\
 		       SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_192000)
 #define WCD9320_FORMATS (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE)
+/*
+ * Capture: the vendor DAI advertises the same rates as playback; only the
+ * rates up to 48 kHz and 16 bit samples (the TX port sample size programmed
+ * by taiko_codec_reg_init_val[]) are offered here for now.
+ */
+#define WCD9320_TX_RATES (SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |\
+			  SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_48000)
+#define WCD9320_TX_FORMATS (SNDRV_PCM_FMTBIT_S16_LE)
 
 /* vendor TAIKO_RX_PORT_START_NUMBER / TAIKO_RX_MAX / taiko_rx_chs[] */
 #define WCD9320_RX_START		16
@@ -66,6 +79,20 @@
 /* the vendor driver only has "SLIM RXn MUX" widgets for RX1..RX7 */
 #define WCD9320_NUM_RX_MUX		7
 #define WCD9320_NUM_INTERPOLATORS	7
+
+/* vendor TAIKO_TX_MAX / taiko_tx_chs[]: TX port n is SLIMbus port n */
+#define WCD9320_TX_MAX			16
+/* vendor NUM_DECIMATORS; there are "SLIM TXn MUX" widgets for TX1..TX10 */
+#define WCD9320_NUM_DECIMATORS		10
+#define WCD9320_NUM_TX_MUX		10
+#define WCD9320_NUM_MICBIAS		4
+#define WCD9320_NUM_CFILT		3
+
+/* TXn (decimator n, 1 based) register from the TX1 one */
+#define WCD9320_TX_REG(reg, dec)	((reg) + 8 * ((dec) - 1))
+
+/* vendor CF_MIN_3DB_* */
+#define WCD9320_CF_MIN_3DB_150HZ	0x2
 
 /* vendor WATER_MARK_VAL: 12 byte water mark, port enable */
 #define WCD9320_SLIM_WATER_MARK_VAL	((2 << 1) | 1)
@@ -100,6 +127,7 @@ enum {
 
 enum {
 	AIF1_PB = 0,
+	AIF1_CAP,
 	NUM_CODEC_DAIS,
 };
 
@@ -139,6 +167,25 @@ struct wcd9320_dai_data {
 	bool stream_on;
 };
 
+struct wcd9320;
+
+/* vendor struct hpf_work */
+struct wcd9320_hpf_work {
+	struct wcd9320 *wcd;
+	u32 decimator;
+	u8 tx_hpf_cut_of_freq;
+	bool tx_hpf_bypass;
+	struct delayed_work dwork;
+};
+
+/* micbias part of the vendor struct wcd9xxx_micbias_setting */
+struct wcd9320_micbias_cfg {
+	u32 ldoh_v;
+	u32 cfilt_mv[WCD9320_NUM_CFILT];
+	u32 cfilt_sel[WCD9320_NUM_MICBIAS];
+	bool ext_cap[WCD9320_NUM_MICBIAS];
+};
+
 struct wcd9320 {
 	struct device *dev;
 	struct slim_device *slim;
@@ -162,6 +209,15 @@ struct wcd9320 {
 	unsigned int rx_port_value[WCD9320_NUM_RX_MUX];
 	struct wcd9320_dai_data dai[NUM_CODEC_DAIS];
 
+	/* capture */
+	struct wcd9320_slim_ch tx_chs[WCD9320_TX_MAX];
+	unsigned int num_tx_port;
+	int tx_port_value[WCD9320_TX_MAX];
+	struct wcd9320_micbias_cfg micb;
+	int adc_count;
+	int cfilt_users[WCD9320_NUM_CFILT];
+	struct wcd9320_hpf_work tx_hpf_work[WCD9320_NUM_DECIMATORS];
+
 	/* class-H / charge pump bookkeeping, vendor struct wcd9xxx_clsh_cdc_data */
 	u8 clsh_state;
 	int clsh_users;
@@ -176,6 +232,7 @@ static const char * const wcd9320_supplies[] = {
 
 static const DECLARE_TLV_DB_SCALE(digital_gain, 0, 1, 0);
 static const DECLARE_TLV_DB_SCALE(line_gain, 0, 7, 1);
+static const DECLARE_TLV_DB_SCALE(analog_gain, 0, 25, 1);
 
 static void wcd9320_apply(struct snd_soc_component *comp,
 			  const struct wcd9320_reg_mask_val *tbl, size_t num)
@@ -821,7 +878,65 @@ static int wcd9320_pa_gain_put(struct snd_kcontrol *kcontrol,
 	return ret < 0 ? ret : !!ret;
 }
 
-/* taiko_snd_controls (RX part) and taiko_2_x_analog_gain_controls (RX part) */
+/* vendor cf_decN_enum: TX high pass filter corner frequency */
+#define WCD9320_CF_DEC_ENUM(dec) \
+	SOC_ENUM_SINGLE(WCD9320_TX_REG(WCD9320_A_CDC_TX1_MUX_CTL, dec), 4, 3, cf_text)
+
+static const struct soc_enum cf_dec_enum[WCD9320_NUM_DECIMATORS] = {
+	WCD9320_CF_DEC_ENUM(1), WCD9320_CF_DEC_ENUM(2), WCD9320_CF_DEC_ENUM(3),
+	WCD9320_CF_DEC_ENUM(4), WCD9320_CF_DEC_ENUM(5), WCD9320_CF_DEC_ENUM(6),
+	WCD9320_CF_DEC_ENUM(7), WCD9320_CF_DEC_ENUM(8), WCD9320_CF_DEC_ENUM(9),
+	WCD9320_CF_DEC_ENUM(10),
+};
+
+/*
+ * taiko_tx_hpf_bypass_get() / taiko_tx_hpf_bypass_put(). As in the vendor
+ * driver the "TXn HPF Switch" value is the *bypass* flag: 1 bypasses the
+ * high pass filter of decimator n the next time it is powered up.
+ */
+static int wcd9320_tx_hpf_bypass_get(struct snd_kcontrol *kcontrol,
+				     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+	unsigned int tx_index = kcontrol->private_value;
+
+	if (tx_index < 1 || tx_index > WCD9320_NUM_DECIMATORS)
+		return -EINVAL;
+
+	ucontrol->value.integer.value[0] =
+		wcd->tx_hpf_work[tx_index - 1].tx_hpf_bypass;
+
+	return 0;
+}
+
+static int wcd9320_tx_hpf_bypass_put(struct snd_kcontrol *kcontrol,
+				     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+	unsigned int tx_index = kcontrol->private_value;
+	bool bypass = !!ucontrol->value.integer.value[0];
+
+	if (tx_index < 1 || tx_index > WCD9320_NUM_DECIMATORS)
+		return -EINVAL;
+
+	if (wcd->tx_hpf_work[tx_index - 1].tx_hpf_bypass == bypass)
+		return 0;
+
+	wcd->tx_hpf_work[tx_index - 1].tx_hpf_bypass = bypass;
+
+	return 1;
+}
+
+#define WCD9320_TX_HPF_SWITCH(dec) \
+	SOC_SINGLE_BOOL_EXT("TX" #dec " HPF Switch", dec, \
+			    wcd9320_tx_hpf_bypass_get, wcd9320_tx_hpf_bypass_put)
+
+/*
+ * taiko_snd_controls (without the IIR, ANC, MAD and compander controls) and
+ * taiko_2_x_analog_gain_controls
+ */
 static const struct snd_kcontrol_new wcd9320_snd_controls[] = {
 	SOC_SINGLE_S8_TLV("RX1 Digital Volume", WCD9320_A_CDC_RX1_VOL_CTL_B2_CTL,
 			  -84, 40, digital_gain),
@@ -871,6 +986,64 @@ static const struct snd_kcontrol_new wcd9320_snd_controls[] = {
 
 	SOC_SINGLE_TLV("SPK DRV Volume", WCD9320_A_SPKR_DRV_GAIN, 3, 8, 1,
 		       line_gain),
+
+	/* TX: decimator digital gain */
+	SOC_SINGLE_S8_TLV("DEC1 Volume", WCD9320_A_CDC_TX1_VOL_CTL_GAIN,
+			  -84, 40, digital_gain),
+	SOC_SINGLE_S8_TLV("DEC2 Volume", WCD9320_A_CDC_TX2_VOL_CTL_GAIN,
+			  -84, 40, digital_gain),
+	SOC_SINGLE_S8_TLV("DEC3 Volume", WCD9320_A_CDC_TX3_VOL_CTL_GAIN,
+			  -84, 40, digital_gain),
+	SOC_SINGLE_S8_TLV("DEC4 Volume", WCD9320_A_CDC_TX4_VOL_CTL_GAIN,
+			  -84, 40, digital_gain),
+	SOC_SINGLE_S8_TLV("DEC5 Volume", WCD9320_A_CDC_TX5_VOL_CTL_GAIN,
+			  -84, 40, digital_gain),
+	SOC_SINGLE_S8_TLV("DEC6 Volume", WCD9320_A_CDC_TX6_VOL_CTL_GAIN,
+			  -84, 40, digital_gain),
+	SOC_SINGLE_S8_TLV("DEC7 Volume", WCD9320_A_CDC_TX7_VOL_CTL_GAIN,
+			  -84, 40, digital_gain),
+	SOC_SINGLE_S8_TLV("DEC8 Volume", WCD9320_A_CDC_TX8_VOL_CTL_GAIN,
+			  -84, 40, digital_gain),
+	SOC_SINGLE_S8_TLV("DEC9 Volume", WCD9320_A_CDC_TX9_VOL_CTL_GAIN,
+			  -84, 40, digital_gain),
+	SOC_SINGLE_S8_TLV("DEC10 Volume", WCD9320_A_CDC_TX10_VOL_CTL_GAIN,
+			  -84, 40, digital_gain),
+
+	SOC_ENUM("TX1 HPF cut off", cf_dec_enum[0]),
+	SOC_ENUM("TX2 HPF cut off", cf_dec_enum[1]),
+	SOC_ENUM("TX3 HPF cut off", cf_dec_enum[2]),
+	SOC_ENUM("TX4 HPF cut off", cf_dec_enum[3]),
+	SOC_ENUM("TX5 HPF cut off", cf_dec_enum[4]),
+	SOC_ENUM("TX6 HPF cut off", cf_dec_enum[5]),
+	SOC_ENUM("TX7 HPF cut off", cf_dec_enum[6]),
+	SOC_ENUM("TX8 HPF cut off", cf_dec_enum[7]),
+	SOC_ENUM("TX9 HPF cut off", cf_dec_enum[8]),
+	SOC_ENUM("TX10 HPF cut off", cf_dec_enum[9]),
+
+	WCD9320_TX_HPF_SWITCH(1),
+	WCD9320_TX_HPF_SWITCH(2),
+	WCD9320_TX_HPF_SWITCH(3),
+	WCD9320_TX_HPF_SWITCH(4),
+	WCD9320_TX_HPF_SWITCH(5),
+	WCD9320_TX_HPF_SWITCH(6),
+	WCD9320_TX_HPF_SWITCH(7),
+	WCD9320_TX_HPF_SWITCH(8),
+	WCD9320_TX_HPF_SWITCH(9),
+	WCD9320_TX_HPF_SWITCH(10),
+
+	/* TX: analog (ADC) gain, Taiko 2.0 registers */
+	SOC_SINGLE_TLV("ADC1 Volume", WCD9320_A_CDC_TX_1_GAIN, 2, 19, 0,
+		       analog_gain),
+	SOC_SINGLE_TLV("ADC2 Volume", WCD9320_A_CDC_TX_2_GAIN, 2, 19, 0,
+		       analog_gain),
+	SOC_SINGLE_TLV("ADC3 Volume", WCD9320_A_CDC_TX_3_GAIN, 2, 19, 0,
+		       analog_gain),
+	SOC_SINGLE_TLV("ADC4 Volume", WCD9320_A_CDC_TX_4_GAIN, 2, 19, 0,
+		       analog_gain),
+	SOC_SINGLE_TLV("ADC5 Volume", WCD9320_A_CDC_TX_5_GAIN, 2, 19, 0,
+		       analog_gain),
+	SOC_SINGLE_TLV("ADC6 Volume", WCD9320_A_CDC_TX_6_GAIN, 2, 19, 0,
+		       analog_gain),
 };
 
 static const char * const rx_mix1_text[] = {
@@ -1088,6 +1261,298 @@ static const struct snd_kcontrol_new slim_rx_mux[WCD9320_NUM_RX_MUX] = {
 			  slim_rx_mux_get, slim_rx_mux_put),
 };
 
+/*
+ * TX (capture) muxes. The enum texts are the complete vendor ones so that
+ * the register values match; only the ADC and decimator inputs have DAPM
+ * routes (TODO: DMICn, ANCn_FB, ADCMB, RMIXn).
+ */
+static const char * const sb_tx1_mux_text[] = {
+	"ZERO", "RMIX1", "RMIX2", "RMIX3", "RMIX4", "RMIX5", "RMIX6", "RMIX7",
+	"DEC1"
+};
+
+static const char * const sb_tx2_mux_text[] = {
+	"ZERO", "RMIX1", "RMIX2", "RMIX3", "RMIX4", "RMIX5", "RMIX6", "RMIX7",
+	"DEC2"
+};
+
+static const char * const sb_tx3_mux_text[] = {
+	"ZERO", "RMIX1", "RMIX2", "RMIX3", "RMIX4", "RMIX5", "RMIX6", "RMIX7",
+	"DEC3"
+};
+
+static const char * const sb_tx4_mux_text[] = {
+	"ZERO", "RMIX1", "RMIX2", "RMIX3", "RMIX4", "RMIX5", "RMIX6", "RMIX7",
+	"DEC4"
+};
+
+static const char * const sb_tx5_mux_text[] = {
+	"ZERO", "RMIX1", "RMIX2", "RMIX3", "RMIX4", "RMIX5", "RMIX6", "RMIX7",
+	"DEC5"
+};
+
+static const char * const sb_tx6_mux_text[] = {
+	"ZERO", "RMIX1", "RMIX2", "RMIX3", "RMIX4", "RMIX5", "RMIX6", "RMIX7",
+	"DEC6"
+};
+
+static const char * const sb_tx7_to_tx10_mux_text[] = {
+	"ZERO", "RMIX1", "RMIX2", "RMIX3", "RMIX4", "RMIX5", "RMIX6", "RMIX7",
+	"DEC1", "DEC2", "DEC3", "DEC4", "DEC5", "DEC6", "DEC7", "DEC8",
+	"DEC9", "DEC10"
+};
+
+static const char * const dec1_mux_text[] = {
+	"ZERO", "DMIC1", "ADC6",
+};
+
+static const char * const dec2_mux_text[] = {
+	"ZERO", "DMIC2", "ADC5",
+};
+
+static const char * const dec3_mux_text[] = {
+	"ZERO", "DMIC3", "ADC4",
+};
+
+static const char * const dec4_mux_text[] = {
+	"ZERO", "DMIC4", "ADC3",
+};
+
+static const char * const dec5_mux_text[] = {
+	"ZERO", "DMIC5", "ADC2",
+};
+
+static const char * const dec6_mux_text[] = {
+	"ZERO", "DMIC6", "ADC1",
+};
+
+static const char * const dec7_mux_text[] = {
+	"ZERO", "DMIC1", "DMIC6", "ADC1", "ADC6", "ANC1_FB", "ANC2_FB",
+};
+
+static const char * const dec8_mux_text[] = {
+	"ZERO", "DMIC2", "DMIC5", "ADC2", "ADC5", "ANC1_FB", "ANC2_FB",
+};
+
+static const char * const dec9_mux_text[] = {
+	"ZERO", "DMIC4", "DMIC5", "ADC2", "ADC3", "ADCMB", "ANC1_FB", "ANC2_FB",
+};
+
+static const char * const dec10_mux_text[] = {
+	"ZERO", "DMIC3", "DMIC6", "ADC1", "ADC4", "ADCMB", "ANC1_FB", "ANC2_FB",
+};
+
+static const struct soc_enum sb_tx1_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_SB_B1_CTL, 0, 9, sb_tx1_mux_text);
+static const struct soc_enum sb_tx2_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_SB_B2_CTL, 0, 9, sb_tx2_mux_text);
+static const struct soc_enum sb_tx3_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_SB_B3_CTL, 0, 9, sb_tx3_mux_text);
+static const struct soc_enum sb_tx4_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_SB_B4_CTL, 0, 9, sb_tx4_mux_text);
+static const struct soc_enum sb_tx5_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_SB_B5_CTL, 0, 9, sb_tx5_mux_text);
+static const struct soc_enum sb_tx6_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_SB_B6_CTL, 0, 9, sb_tx6_mux_text);
+static const struct soc_enum sb_tx7_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_SB_B7_CTL, 0, 18,
+			sb_tx7_to_tx10_mux_text);
+static const struct soc_enum sb_tx8_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_SB_B8_CTL, 0, 18,
+			sb_tx7_to_tx10_mux_text);
+static const struct soc_enum sb_tx9_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_SB_B9_CTL, 0, 18,
+			sb_tx7_to_tx10_mux_text);
+static const struct soc_enum sb_tx10_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_SB_B10_CTL, 0, 18,
+			sb_tx7_to_tx10_mux_text);
+
+static const struct soc_enum dec1_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_B1_CTL, 0, 3, dec1_mux_text);
+static const struct soc_enum dec2_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_B1_CTL, 2, 3, dec2_mux_text);
+static const struct soc_enum dec3_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_B1_CTL, 4, 3, dec3_mux_text);
+static const struct soc_enum dec4_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_B1_CTL, 6, 3, dec4_mux_text);
+static const struct soc_enum dec5_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_B2_CTL, 0, 3, dec5_mux_text);
+static const struct soc_enum dec6_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_B2_CTL, 2, 3, dec6_mux_text);
+static const struct soc_enum dec7_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_B2_CTL, 4, 7, dec7_mux_text);
+static const struct soc_enum dec8_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_B3_CTL, 0, 7, dec8_mux_text);
+static const struct soc_enum dec9_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_B3_CTL, 3, 8, dec9_mux_text);
+static const struct soc_enum dec10_mux_enum =
+	SOC_ENUM_SINGLE(WCD9320_A_CDC_CONN_TX_B4_CTL, 0, 8, dec10_mux_text);
+
+static const struct snd_kcontrol_new sb_tx1_mux =
+	SOC_DAPM_ENUM("SLIM TX1 MUX Mux", sb_tx1_mux_enum);
+static const struct snd_kcontrol_new sb_tx2_mux =
+	SOC_DAPM_ENUM("SLIM TX2 MUX Mux", sb_tx2_mux_enum);
+static const struct snd_kcontrol_new sb_tx3_mux =
+	SOC_DAPM_ENUM("SLIM TX3 MUX Mux", sb_tx3_mux_enum);
+static const struct snd_kcontrol_new sb_tx4_mux =
+	SOC_DAPM_ENUM("SLIM TX4 MUX Mux", sb_tx4_mux_enum);
+static const struct snd_kcontrol_new sb_tx5_mux =
+	SOC_DAPM_ENUM("SLIM TX5 MUX Mux", sb_tx5_mux_enum);
+static const struct snd_kcontrol_new sb_tx6_mux =
+	SOC_DAPM_ENUM("SLIM TX6 MUX Mux", sb_tx6_mux_enum);
+static const struct snd_kcontrol_new sb_tx7_mux =
+	SOC_DAPM_ENUM("SLIM TX7 MUX Mux", sb_tx7_mux_enum);
+static const struct snd_kcontrol_new sb_tx8_mux =
+	SOC_DAPM_ENUM("SLIM TX8 MUX Mux", sb_tx8_mux_enum);
+static const struct snd_kcontrol_new sb_tx9_mux =
+	SOC_DAPM_ENUM("SLIM TX9 MUX Mux", sb_tx9_mux_enum);
+static const struct snd_kcontrol_new sb_tx10_mux =
+	SOC_DAPM_ENUM("SLIM TX10 MUX Mux", sb_tx10_mux_enum);
+
+/*
+ * Decimator number (1..10) of a "DECn MUX" widget. The vendor code parses
+ * the widget name; the clock enable bit of the widget says the same.
+ */
+static unsigned int wcd9320_dec_mux_to_decimator(struct snd_soc_dapm_widget *w)
+{
+	if (w->reg == WCD9320_A_CDC_CLK_TX_CLK_EN_B2_CTL)
+		return w->shift + 9;
+
+	return w->shift + 1;
+}
+
+/*
+ * wcd9320_put_dec_enum(): besides the mux itself select the ADC or the
+ * DMIC input of the decimator (TXn_MUX_CTL bit 0).
+ */
+static int wcd9320_put_dec_enum(struct snd_kcontrol *kc,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_dapm_widget *w = snd_soc_dapm_kcontrol_to_widget(kc);
+	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+	struct soc_enum *e = (struct soc_enum *)kc->private_value;
+	unsigned int dec_mux = ucontrol->value.enumerated.item[0];
+	unsigned int decimator = wcd9320_dec_mux_to_decimator(w);
+	u8 adc_dmic_sel;
+
+	if (dec_mux >= e->items)
+		return -EINVAL;
+
+	if (decimator < 1 || decimator > WCD9320_NUM_DECIMATORS)
+		return -EINVAL;
+
+	if (decimator <= 6)
+		adc_dmic_sel = (dec_mux == 1) ? 0x1 : 0x0;
+	else
+		adc_dmic_sel = (dec_mux == 1 || dec_mux == 2) ? 0x1 : 0x0;
+
+	snd_soc_component_update_bits(comp,
+				      WCD9320_TX_REG(WCD9320_A_CDC_TX1_MUX_CTL,
+						     decimator),
+				      0x1, adc_dmic_sel);
+
+	return snd_soc_dapm_put_enum_double(kc, ucontrol);
+}
+
+#define WCD9320_DEC_ENUM(xname, xenum) \
+{	.iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = xname, \
+	.info = snd_soc_info_enum_double, \
+	.get = snd_soc_dapm_get_enum_double, \
+	.put = wcd9320_put_dec_enum, \
+	.private_value = (unsigned long)&xenum }
+
+static const struct snd_kcontrol_new dec1_mux =
+	WCD9320_DEC_ENUM("DEC1 MUX Mux", dec1_mux_enum);
+static const struct snd_kcontrol_new dec2_mux =
+	WCD9320_DEC_ENUM("DEC2 MUX Mux", dec2_mux_enum);
+static const struct snd_kcontrol_new dec3_mux =
+	WCD9320_DEC_ENUM("DEC3 MUX Mux", dec3_mux_enum);
+static const struct snd_kcontrol_new dec4_mux =
+	WCD9320_DEC_ENUM("DEC4 MUX Mux", dec4_mux_enum);
+static const struct snd_kcontrol_new dec5_mux =
+	WCD9320_DEC_ENUM("DEC5 MUX Mux", dec5_mux_enum);
+static const struct snd_kcontrol_new dec6_mux =
+	WCD9320_DEC_ENUM("DEC6 MUX Mux", dec6_mux_enum);
+static const struct snd_kcontrol_new dec7_mux =
+	WCD9320_DEC_ENUM("DEC7 MUX Mux", dec7_mux_enum);
+static const struct snd_kcontrol_new dec8_mux =
+	WCD9320_DEC_ENUM("DEC8 MUX Mux", dec8_mux_enum);
+static const struct snd_kcontrol_new dec9_mux =
+	WCD9320_DEC_ENUM("DEC9 MUX Mux", dec9_mux_enum);
+static const struct snd_kcontrol_new dec10_mux =
+	WCD9320_DEC_ENUM("DEC10 MUX Mux", dec10_mux_enum);
+
+/*
+ * slim_tx_mixer_get() / slim_tx_mixer_put(): "AIF1_CAP Mixer SLIM TXn"
+ * assigns SLIMbus TX port n - 1 to the capture DAI. The vendor virtual
+ * port validation is not needed with a single capture DAI.
+ */
+static int slim_tx_mixer_get(struct snd_kcontrol *kc,
+			     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_dapm_widget *w = snd_soc_dapm_kcontrol_to_widget(kc);
+	struct device *dev = snd_soc_dapm_to_dev(w->dapm);
+	struct wcd9320 *wcd = dev_get_drvdata(dev);
+	struct soc_mixer_control *mixer =
+		(struct soc_mixer_control *)kc->private_value;
+	int dai_id = w->shift;
+	unsigned int port_id = mixer->shift;
+
+	ucontrol->value.integer.value[0] =
+		wcd->tx_port_value[port_id] == dai_id;
+
+	return 0;
+}
+
+static int slim_tx_mixer_put(struct snd_kcontrol *kc,
+			     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_dapm_widget *w = snd_soc_dapm_kcontrol_to_widget(kc);
+	struct device *dev = snd_soc_dapm_to_dev(w->dapm);
+	struct wcd9320 *wcd = dev_get_drvdata(dev);
+	struct soc_mixer_control *mixer =
+		(struct soc_mixer_control *)kc->private_value;
+	int enable = !!ucontrol->value.integer.value[0];
+	int dai_id = w->shift;
+	unsigned int port_id = mixer->shift;
+
+	if (dai_id != AIF1_CAP || port_id >= WCD9320_TX_MAX)
+		return -EINVAL;
+
+	/* only add to the list if the value is not set */
+	if (enable && wcd->tx_port_value[port_id] != dai_id) {
+		wcd->tx_port_value[port_id] = dai_id;
+		list_add_tail(&wcd->tx_chs[port_id].list,
+			      &wcd->dai[dai_id].slim_ch_list);
+	} else if (!enable && wcd->tx_port_value[port_id] == dai_id) {
+		wcd->tx_port_value[port_id] = -1;
+		list_del_init(&wcd->tx_chs[port_id].list);
+	} else {
+		return 0;
+	}
+
+	snd_soc_dapm_mixer_update_power(w->dapm, kc, enable, NULL);
+
+	return 1;
+}
+
+#define WCD9320_SLIM_TX_SWITCH(n) \
+	SOC_SINGLE_EXT("SLIM TX" #n, SND_SOC_NOPM, (n) - 1, 1, 0, \
+		       slim_tx_mixer_get, slim_tx_mixer_put)
+
+static const struct snd_kcontrol_new aif1_cap_mixer[] = {
+	WCD9320_SLIM_TX_SWITCH(1),
+	WCD9320_SLIM_TX_SWITCH(2),
+	WCD9320_SLIM_TX_SWITCH(3),
+	WCD9320_SLIM_TX_SWITCH(4),
+	WCD9320_SLIM_TX_SWITCH(5),
+	WCD9320_SLIM_TX_SWITCH(6),
+	WCD9320_SLIM_TX_SWITCH(7),
+	WCD9320_SLIM_TX_SWITCH(8),
+	WCD9320_SLIM_TX_SWITCH(9),
+	WCD9320_SLIM_TX_SWITCH(10),
+};
+
 /* DAPM widget events */
 
 /* taiko_codec_enable_int_port() */
@@ -1098,11 +1563,13 @@ static void wcd9320_codec_enable_int_port(struct wcd9320 *wcd,
 	unsigned int reg, val, port_num;
 
 	list_for_each_entry(ch, &dai->slim_ch_list, list) {
-		if (ch->port < WCD9320_RX_START)
-			continue;
-
-		port_num = ch->port - WCD9320_RX_START;
-		reg = WCD9320_SLIM_PGD_PORT_INT_EN0 + (port_num / 8);
+		if (ch->port >= WCD9320_RX_START) {
+			port_num = ch->port - WCD9320_RX_START;
+			reg = WCD9320_SLIM_PGD_PORT_INT_EN0 + (port_num / 8);
+		} else {
+			port_num = ch->port;
+			reg = WCD9320_SLIM_PGD_PORT_INT_TX_EN0 + (port_num / 8);
+		}
 		val = 0;
 		regmap_read(wcd->if_regmap, reg, &val);
 		if (!(val & BIT(port_num % 8)))
@@ -1123,6 +1590,345 @@ static int wcd9320_codec_enable_slimrx(struct snd_soc_dapm_widget *w,
 
 	if (event == SND_SOC_DAPM_POST_PMU)
 		wcd9320_codec_enable_int_port(wcd, &wcd->dai[w->shift]);
+
+	return 0;
+}
+
+/*
+ * taiko_codec_enable_slimtx(). As on the RX side the SLIMbus channels are
+ * handled by the DAI callbacks (wcd9xxx_cfg_slim_sch_tx() is split between
+ * wcd9320_slim_set_hw_params() and the stream start in .trigger).
+ */
+static int wcd9320_codec_enable_slimtx(struct snd_soc_dapm_widget *w,
+				       struct snd_kcontrol *kc, int event)
+{
+	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+
+	if (event == SND_SOC_DAPM_POST_PMU)
+		wcd9320_codec_enable_int_port(wcd, &wcd->dai[w->shift]);
+
+	return 0;
+}
+
+/*
+ * __taiko_codec_enable_ldo_h(). The vendor code takes the audio bandgap and
+ * the RC oscillator clock block around the register write. Here "LDO_H" is
+ * supplied by "MCLK" (bandgap and MCLK clock block, as the vendor device
+ * tree routes it) and sorted after it (DAPM subsequence 1), so the bandgap
+ * and a clock are already running; the RC oscillator is not used.
+ */
+static int wcd9320_codec_enable_ldo_h(struct snd_soc_dapm_widget *w,
+				      struct snd_kcontrol *kc, int event)
+{
+	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		snd_soc_component_update_bits(comp, WCD9320_A_LDO_H_MODE_1,
+					      BIT(7), BIT(7));
+		/* LDO enable requires 1ms to settle down */
+		usleep_range(1000, 1100);
+		break;
+	case SND_SOC_DAPM_POST_PMD:
+		snd_soc_component_update_bits(comp, WCD9320_A_LDO_H_MODE_1,
+					      BIT(7), 0);
+		break;
+	}
+
+	return 0;
+}
+
+static const u16 wcd9320_cfilt_ctl_reg[WCD9320_NUM_CFILT] = {
+	WCD9320_A_MICB_CFILT_1_CTL,
+	WCD9320_A_MICB_CFILT_2_CTL,
+	WCD9320_A_MICB_CFILT_3_CTL,
+};
+
+/*
+ * wcd9xxx_resmgr_cfilt_get() / wcd9xxx_resmgr_cfilt_put(), without the
+ * notifications to MBHC.
+ */
+static void wcd9320_cfilt_get(struct snd_soc_component *comp, unsigned int sel)
+{
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+
+	if (sel >= WCD9320_NUM_CFILT)
+		return;
+
+	if (wcd->cfilt_users[sel]++ == 0)
+		snd_soc_component_update_bits(comp, wcd9320_cfilt_ctl_reg[sel],
+					      0x80, 0x80);
+}
+
+static void wcd9320_cfilt_put(struct snd_soc_component *comp, unsigned int sel)
+{
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+
+	if (sel >= WCD9320_NUM_CFILT)
+		return;
+
+	if (WARN_ON(wcd->cfilt_users[sel] == 0))
+		return;
+
+	if (--wcd->cfilt_users[sel] == 0)
+		snd_soc_component_update_bits(comp, wcd9320_cfilt_ctl_reg[sel],
+					      0x80, 0x00);
+}
+
+static const u16 wcd9320_micb_ctl_reg[WCD9320_NUM_MICBIAS] = {
+	WCD9320_A_MICB_1_CTL,
+	WCD9320_A_MICB_2_CTL,
+	WCD9320_A_MICB_3_CTL,
+	WCD9320_A_MICB_4_CTL,
+};
+
+static const u16 wcd9320_micb_int_rbias_reg[WCD9320_NUM_MICBIAS] = {
+	WCD9320_A_MICB_1_INT_RBIAS,
+	WCD9320_A_MICB_2_INT_RBIAS,
+	WCD9320_A_MICB_3_INT_RBIAS,
+	WCD9320_A_MICB_4_INT_RBIAS,
+};
+
+/*
+ * taiko_codec_enable_micbias(). Not ported: the notifications to MBHC and,
+ * because MBHC never starts here, the "MIC BIAS2 is headset only"
+ * conditional enable (vendor qcom,cdc-micbias2-headset-only): MIC BIAS2 is
+ * switched like the other ones.
+ */
+static int wcd9320_codec_enable_micbias(struct snd_soc_dapm_widget *w,
+					struct snd_kcontrol *kc, int event)
+{
+	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+	unsigned int micb, micb_ctl_reg, micb_int_reg, cfilt_sel;
+
+	if (strstr(w->name, "MIC BIAS1")) {
+		micb = 0;
+	} else if (strstr(w->name, "MIC BIAS2")) {
+		micb = 1;
+	} else if (strstr(w->name, "MIC BIAS3")) {
+		micb = 2;
+	} else if (strstr(w->name, "MIC BIAS4")) {
+		micb = 3;
+	} else {
+		dev_err(comp->dev, "invalid micbias %s\n", w->name);
+		return -EINVAL;
+	}
+
+	micb_ctl_reg = wcd9320_micb_ctl_reg[micb];
+	micb_int_reg = wcd9320_micb_int_rbias_reg[micb];
+	cfilt_sel = wcd->micb.cfilt_sel[micb];
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		wcd9320_cfilt_get(comp, cfilt_sel);
+
+		if (strstr(w->name, "Internal1"))
+			snd_soc_component_update_bits(comp, micb_int_reg, 0xE0, 0xE0);
+		else if (strstr(w->name, "Internal2"))
+			snd_soc_component_update_bits(comp, micb_int_reg, 0x1C, 0x1C);
+		else if (strstr(w->name, "Internal3"))
+			snd_soc_component_update_bits(comp, micb_int_reg, 0x3, 0x3);
+		else
+			/* if not internal, write the register default value */
+			snd_soc_component_write(comp, micb_int_reg, 0x24);
+
+		snd_soc_component_update_bits(comp, micb_ctl_reg,
+					      BIT(w->shift), BIT(w->shift));
+		break;
+	case SND_SOC_DAPM_POST_PMU:
+		usleep_range(5000, 5100);
+		break;
+	case SND_SOC_DAPM_POST_PMD:
+		snd_soc_component_update_bits(comp, micb_ctl_reg, BIT(w->shift), 0);
+
+		if (strstr(w->name, "Internal1"))
+			snd_soc_component_update_bits(comp, micb_int_reg, 0x80, 0x00);
+		else if (strstr(w->name, "Internal2"))
+			snd_soc_component_update_bits(comp, micb_int_reg, 0x10, 0x00);
+		else if (strstr(w->name, "Internal3"))
+			snd_soc_component_update_bits(comp, micb_int_reg, 0x2, 0x0);
+
+		wcd9320_cfilt_put(comp, cfilt_sel);
+		break;
+	}
+
+	return 0;
+}
+
+/* taiko_codec_enable_adc_block() */
+static void wcd9320_codec_enable_adc_block(struct snd_soc_component *comp,
+					   bool enable)
+{
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+
+	if (enable) {
+		wcd->adc_count++;
+		snd_soc_component_update_bits(comp, WCD9320_A_CDC_CLK_OTHR_CTL,
+					      0x2, 0x2);
+	} else {
+		wcd->adc_count--;
+		if (!wcd->adc_count)
+			snd_soc_component_update_bits(comp,
+						      WCD9320_A_CDC_CLK_OTHR_CTL,
+						      0x2, 0x0);
+	}
+}
+
+/* taiko_codec_enable_adc(), Taiko 2.0 register layout */
+static int wcd9320_codec_enable_adc(struct snd_soc_dapm_widget *w,
+				    struct snd_kcontrol *kc, int event)
+{
+	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+	unsigned int adc_reg;
+	u8 init_bit;
+
+	switch (w->reg) {
+	case WCD9320_A_CDC_TX_1_GAIN:
+		adc_reg = WCD9320_A_TX_1_2_TEST_CTL;
+		init_bit = BIT(7);
+		break;
+	case WCD9320_A_CDC_TX_2_GAIN:
+		adc_reg = WCD9320_A_TX_1_2_TEST_CTL;
+		init_bit = BIT(6);
+		break;
+	case WCD9320_A_CDC_TX_3_GAIN:
+		adc_reg = WCD9320_A_TX_3_4_TEST_CTL;
+		init_bit = BIT(7);
+		break;
+	case WCD9320_A_CDC_TX_4_GAIN:
+		adc_reg = WCD9320_A_TX_3_4_TEST_CTL;
+		init_bit = BIT(6);
+		break;
+	case WCD9320_A_CDC_TX_5_GAIN:
+		adc_reg = WCD9320_A_TX_5_6_TEST_CTL;
+		init_bit = BIT(7);
+		break;
+	case WCD9320_A_CDC_TX_6_GAIN:
+		adc_reg = WCD9320_A_TX_5_6_TEST_CTL;
+		init_bit = BIT(6);
+		break;
+	default:
+		dev_err(comp->dev, "invalid ADC register 0x%x\n", w->reg);
+		return -EINVAL;
+	}
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		wcd9320_codec_enable_adc_block(comp, true);
+		snd_soc_component_update_bits(comp, adc_reg, init_bit, init_bit);
+		break;
+	case SND_SOC_DAPM_POST_PMU:
+		snd_soc_component_update_bits(comp, adc_reg, init_bit, 0x00);
+		break;
+	case SND_SOC_DAPM_POST_PMD:
+		wcd9320_codec_enable_adc_block(comp, false);
+		break;
+	}
+
+	return 0;
+}
+
+/* tx_hpf_corner_freq_callback() */
+static void wcd9320_tx_hpf_corner_freq_callback(struct work_struct *work)
+{
+	struct wcd9320_hpf_work *hpf_work =
+		container_of(to_delayed_work(work), struct wcd9320_hpf_work, dwork);
+	struct snd_soc_component *comp = hpf_work->wcd->component;
+
+	if (!comp)
+		return;
+
+	snd_soc_component_update_bits(comp,
+				      WCD9320_TX_REG(WCD9320_A_CDC_TX1_MUX_CTL,
+						     hpf_work->decimator),
+				      0x30, hpf_work->tx_hpf_cut_of_freq << 4);
+}
+
+/*
+ * taiko_codec_enable_dec(): the decimator starts with the 150 Hz high pass
+ * corner and is switched to the configured corner 300 ms later, exactly as
+ * in the vendor driver (delayed work included).
+ */
+static int wcd9320_codec_enable_dec(struct snd_soc_dapm_widget *w,
+				    struct snd_kcontrol *kc, int event)
+{
+	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+	unsigned int decimator = wcd9320_dec_mux_to_decimator(w);
+	unsigned int dec_reset_reg, tx_vol_ctl_reg, tx_mux_ctl_reg, tx_gain_reg;
+	struct wcd9320_hpf_work *hpf;
+	u8 dec_hpf_cut_of_freq;
+
+	if (decimator < 1 || decimator > WCD9320_NUM_DECIMATORS)
+		return -EINVAL;
+
+	if (w->reg == WCD9320_A_CDC_CLK_TX_CLK_EN_B1_CTL)
+		dec_reset_reg = WCD9320_A_CDC_CLK_TX_RESET_B1_CTL;
+	else if (w->reg == WCD9320_A_CDC_CLK_TX_CLK_EN_B2_CTL)
+		dec_reset_reg = WCD9320_A_CDC_CLK_TX_RESET_B2_CTL;
+	else
+		return -EINVAL;
+
+	hpf = &wcd->tx_hpf_work[decimator - 1];
+	tx_vol_ctl_reg = WCD9320_TX_REG(WCD9320_A_CDC_TX1_VOL_CTL_CFG, decimator);
+	tx_mux_ctl_reg = WCD9320_TX_REG(WCD9320_A_CDC_TX1_MUX_CTL, decimator);
+	/* vendor tx_digital_gain_reg[] */
+	tx_gain_reg = WCD9320_TX_REG(WCD9320_A_CDC_TX1_VOL_CTL_GAIN, decimator);
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		/* enable TX digital mute */
+		snd_soc_component_update_bits(comp, tx_vol_ctl_reg, 0x01, 0x01);
+
+		snd_soc_component_update_bits(comp, dec_reset_reg,
+					      BIT(w->shift), BIT(w->shift));
+		snd_soc_component_update_bits(comp, dec_reset_reg,
+					      BIT(w->shift), 0x0);
+
+		if (!hpf->tx_hpf_bypass) {
+			dec_hpf_cut_of_freq =
+				(snd_soc_component_read(comp, tx_mux_ctl_reg) & 0x30) >> 4;
+			hpf->tx_hpf_cut_of_freq = dec_hpf_cut_of_freq;
+
+			if (dec_hpf_cut_of_freq != WCD9320_CF_MIN_3DB_150HZ)
+				snd_soc_component_update_bits(comp, tx_mux_ctl_reg, 0x30,
+							      WCD9320_CF_MIN_3DB_150HZ << 4);
+
+			/* enable HPF */
+			snd_soc_component_update_bits(comp, tx_mux_ctl_reg, 0x08, 0x00);
+		} else {
+			/* bypass HPF */
+			snd_soc_component_update_bits(comp, tx_mux_ctl_reg, 0x08, 0x08);
+		}
+		break;
+	case SND_SOC_DAPM_POST_PMU:
+		/* disable TX digital mute */
+		snd_soc_component_update_bits(comp, tx_vol_ctl_reg, 0x01, 0x00);
+
+		if (hpf->tx_hpf_cut_of_freq != WCD9320_CF_MIN_3DB_150HZ &&
+		    !hpf->tx_hpf_bypass)
+			schedule_delayed_work(&hpf->dwork, msecs_to_jiffies(300));
+
+		/* apply the digital gain after the decimator is enabled */
+		snd_soc_component_write(comp, tx_gain_reg,
+					snd_soc_component_read(comp, tx_gain_reg));
+		break;
+	case SND_SOC_DAPM_PRE_PMD:
+		snd_soc_component_update_bits(comp, tx_vol_ctl_reg, 0x01, 0x01);
+		cancel_delayed_work_sync(&hpf->dwork);
+		break;
+	case SND_SOC_DAPM_POST_PMD:
+		/*
+		 * As in the vendor code the saved corner frequency is restored
+		 * even if the filter was bypassed (and nothing was saved).
+		 */
+		snd_soc_component_update_bits(comp, tx_mux_ctl_reg, 0x08, 0x08);
+		snd_soc_component_update_bits(comp, tx_mux_ctl_reg, 0x30,
+					      hpf->tx_hpf_cut_of_freq << 4);
+		break;
+	}
 
 	return 0;
 }
@@ -1425,6 +2231,31 @@ static int wcd9320_codec_dsm_mux_event(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
+/*
+ * Vendor SND_SOC_DAPM_MICBIAS_E(name, SND_SOC_NOPM, 7, 0, ...): an in-path
+ * micbias widget (the board routes "AMICn" <- "MIC BIASn ..." <- microphone);
+ * shift 7 is the enable bit of MICB_n_CTL used by the event handler.
+ */
+#define WCD9320_DAPM_MICBIAS(wname) \
+(struct snd_soc_dapm_widget) { \
+	.id = snd_soc_dapm_micbias, .name = wname, \
+	SND_SOC_DAPM_INIT_REG_VAL(SND_SOC_NOPM, 7, 0), \
+	.kcontrol_news = NULL, .num_kcontrols = 0, \
+	.event = wcd9320_codec_enable_micbias, \
+	.event_flags = SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU | \
+		       SND_SOC_DAPM_POST_PMD}
+
+#define WCD9320_DAPM_ADC(wname, wreg) \
+	SND_SOC_DAPM_ADC_E(wname, NULL, wreg, 7, 0, wcd9320_codec_enable_adc, \
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU | \
+			   SND_SOC_DAPM_POST_PMD)
+
+#define WCD9320_DAPM_DEC_MUX(wname, wreg, wshift, wcontrol) \
+	SND_SOC_DAPM_MUX_E(wname, wreg, wshift, 0, wcontrol, \
+			   wcd9320_codec_enable_dec, \
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU | \
+			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD)
+
 static const struct snd_soc_dapm_widget wcd9320_dapm_widgets[] = {
 	SND_SOC_DAPM_SUPPLY("MCLK", SND_SOC_NOPM, 0, 0, wcd9320_codec_enable_mclk,
 			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
@@ -1603,6 +2434,80 @@ static const struct snd_soc_dapm_widget wcd9320_dapm_widgets[] = {
 	SND_SOC_DAPM_MIXER("LINEOUT2_PA_MIXER", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("LINEOUT3_PA_MIXER", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("LINEOUT4_PA_MIXER", SND_SOC_NOPM, 0, 0, NULL, 0),
+
+	/* TX */
+	SND_SOC_DAPM_SUPPLY("CDC_CONN", WCD9320_A_CDC_CLK_OTHR_CTL, 2, 0, NULL, 0),
+
+	/* subsequence 1: powered up after and down before "MCLK" */
+	SND_SOC_DAPM_SUPPLY_S("LDO_H", 1, SND_SOC_NOPM, 7, 0,
+			      wcd9320_codec_enable_ldo_h,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+
+	SND_SOC_DAPM_INPUT("AMIC1"),
+	SND_SOC_DAPM_INPUT("AMIC2"),
+	SND_SOC_DAPM_INPUT("AMIC3"),
+	SND_SOC_DAPM_INPUT("AMIC4"),
+	SND_SOC_DAPM_INPUT("AMIC5"),
+	SND_SOC_DAPM_INPUT("AMIC6"),
+
+	WCD9320_DAPM_MICBIAS("MIC BIAS1 External"),
+	WCD9320_DAPM_MICBIAS("MIC BIAS1 Internal1"),
+	WCD9320_DAPM_MICBIAS("MIC BIAS1 Internal2"),
+	WCD9320_DAPM_MICBIAS("MIC BIAS2 External"),
+	WCD9320_DAPM_MICBIAS("MIC BIAS2 Internal1"),
+	WCD9320_DAPM_MICBIAS("MIC BIAS2 Internal2"),
+	WCD9320_DAPM_MICBIAS("MIC BIAS2 Internal3"),
+	WCD9320_DAPM_MICBIAS("MIC BIAS3 External"),
+	WCD9320_DAPM_MICBIAS("MIC BIAS3 Internal1"),
+	WCD9320_DAPM_MICBIAS("MIC BIAS3 Internal2"),
+	WCD9320_DAPM_MICBIAS("MIC BIAS4 External"),
+
+	/* vendor taiko_2_dapm_widgets[] */
+	WCD9320_DAPM_ADC("ADC1", WCD9320_A_CDC_TX_1_GAIN),
+	WCD9320_DAPM_ADC("ADC2", WCD9320_A_CDC_TX_2_GAIN),
+	WCD9320_DAPM_ADC("ADC3", WCD9320_A_CDC_TX_3_GAIN),
+	WCD9320_DAPM_ADC("ADC4", WCD9320_A_CDC_TX_4_GAIN),
+	WCD9320_DAPM_ADC("ADC5", WCD9320_A_CDC_TX_5_GAIN),
+	WCD9320_DAPM_ADC("ADC6", WCD9320_A_CDC_TX_6_GAIN),
+
+	WCD9320_DAPM_DEC_MUX("DEC1 MUX", WCD9320_A_CDC_CLK_TX_CLK_EN_B1_CTL, 0,
+			     &dec1_mux),
+	WCD9320_DAPM_DEC_MUX("DEC2 MUX", WCD9320_A_CDC_CLK_TX_CLK_EN_B1_CTL, 1,
+			     &dec2_mux),
+	WCD9320_DAPM_DEC_MUX("DEC3 MUX", WCD9320_A_CDC_CLK_TX_CLK_EN_B1_CTL, 2,
+			     &dec3_mux),
+	WCD9320_DAPM_DEC_MUX("DEC4 MUX", WCD9320_A_CDC_CLK_TX_CLK_EN_B1_CTL, 3,
+			     &dec4_mux),
+	WCD9320_DAPM_DEC_MUX("DEC5 MUX", WCD9320_A_CDC_CLK_TX_CLK_EN_B1_CTL, 4,
+			     &dec5_mux),
+	WCD9320_DAPM_DEC_MUX("DEC6 MUX", WCD9320_A_CDC_CLK_TX_CLK_EN_B1_CTL, 5,
+			     &dec6_mux),
+	WCD9320_DAPM_DEC_MUX("DEC7 MUX", WCD9320_A_CDC_CLK_TX_CLK_EN_B1_CTL, 6,
+			     &dec7_mux),
+	WCD9320_DAPM_DEC_MUX("DEC8 MUX", WCD9320_A_CDC_CLK_TX_CLK_EN_B1_CTL, 7,
+			     &dec8_mux),
+	WCD9320_DAPM_DEC_MUX("DEC9 MUX", WCD9320_A_CDC_CLK_TX_CLK_EN_B2_CTL, 0,
+			     &dec9_mux),
+	WCD9320_DAPM_DEC_MUX("DEC10 MUX", WCD9320_A_CDC_CLK_TX_CLK_EN_B2_CTL, 1,
+			     &dec10_mux),
+
+	SND_SOC_DAPM_MUX("SLIM TX1 MUX", SND_SOC_NOPM, 0, 0, &sb_tx1_mux),
+	SND_SOC_DAPM_MUX("SLIM TX2 MUX", SND_SOC_NOPM, 1, 0, &sb_tx2_mux),
+	SND_SOC_DAPM_MUX("SLIM TX3 MUX", SND_SOC_NOPM, 2, 0, &sb_tx3_mux),
+	SND_SOC_DAPM_MUX("SLIM TX4 MUX", SND_SOC_NOPM, 3, 0, &sb_tx4_mux),
+	SND_SOC_DAPM_MUX("SLIM TX5 MUX", SND_SOC_NOPM, 4, 0, &sb_tx5_mux),
+	SND_SOC_DAPM_MUX("SLIM TX6 MUX", SND_SOC_NOPM, 5, 0, &sb_tx6_mux),
+	SND_SOC_DAPM_MUX("SLIM TX7 MUX", SND_SOC_NOPM, 6, 0, &sb_tx7_mux),
+	SND_SOC_DAPM_MUX("SLIM TX8 MUX", SND_SOC_NOPM, 7, 0, &sb_tx8_mux),
+	SND_SOC_DAPM_MUX("SLIM TX9 MUX", SND_SOC_NOPM, 8, 0, &sb_tx9_mux),
+	SND_SOC_DAPM_MUX("SLIM TX10 MUX", SND_SOC_NOPM, 9, 0, &sb_tx10_mux),
+
+	SND_SOC_DAPM_MIXER("AIF1_CAP Mixer", SND_SOC_NOPM, AIF1_CAP, 0,
+			   aif1_cap_mixer, ARRAY_SIZE(aif1_cap_mixer)),
+
+	SND_SOC_DAPM_AIF_OUT_E("AIF1 CAP", "AIF1 Capture", 0, SND_SOC_NOPM,
+			       AIF1_CAP, 0, wcd9320_codec_enable_slimtx,
+			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
 };
 
 #define WCD9320_RX_MIX1_INP_ROUTES(name) \
@@ -1614,7 +2519,19 @@ static const struct snd_soc_dapm_widget wcd9320_dapm_widgets[] = {
 	{name, "RX6", "SLIM RX6"}, \
 	{name, "RX7", "SLIM RX7"}
 
-/* RX part of the vendor audio_map[] */
+#define WCD9320_SLIM_TX_DEC_ROUTES(name) \
+	{name, "DEC1", "DEC1 MUX"}, \
+	{name, "DEC2", "DEC2 MUX"}, \
+	{name, "DEC3", "DEC3 MUX"}, \
+	{name, "DEC4", "DEC4 MUX"}, \
+	{name, "DEC5", "DEC5 MUX"}, \
+	{name, "DEC6", "DEC6 MUX"}, \
+	{name, "DEC7", "DEC7 MUX"}, \
+	{name, "DEC8", "DEC8 MUX"}, \
+	{name, "DEC9", "DEC9 MUX"}, \
+	{name, "DEC10", "DEC10 MUX"}
+
+/* RX part of the vendor audio_map[], followed by the TX part */
 static const struct snd_soc_dapm_route wcd9320_audio_map[] = {
 	/*
 	 * In the vendor kernel "MCLK" is a machine driver widget routed to
@@ -1755,6 +2672,88 @@ static const struct snd_soc_dapm_route wcd9320_audio_map[] = {
 	WCD9320_RX_MIX1_INP_ROUTES("RX6 MIX1 INP2"),
 	WCD9320_RX_MIX1_INP_ROUTES("RX7 MIX1 INP1"),
 	WCD9320_RX_MIX1_INP_ROUTES("RX7 MIX1 INP2"),
+
+	/*
+	 * TX part of the vendor audio_map[].
+	 *
+	 * "LDO_H" <- "MCLK" is in the vendor device tree (qcom,audio-routing).
+	 * "CDC_CONN" <- "MCLK" is not a vendor route: it makes sure the codec
+	 * clock runs for a capture path whose AMIC has no micbias (and thus
+	 * no LDO_H) routed by the board. It adds no register write.
+	 */
+	{"LDO_H", NULL, "MCLK"},
+	{"CDC_CONN", NULL, "MCLK"},
+
+	{"MIC BIAS1 Internal1", NULL, "LDO_H"},
+	{"MIC BIAS1 Internal2", NULL, "LDO_H"},
+	{"MIC BIAS1 External", NULL, "LDO_H"},
+	{"MIC BIAS2 Internal1", NULL, "LDO_H"},
+	{"MIC BIAS2 Internal2", NULL, "LDO_H"},
+	{"MIC BIAS2 Internal3", NULL, "LDO_H"},
+	{"MIC BIAS2 External", NULL, "LDO_H"},
+	{"MIC BIAS3 Internal1", NULL, "LDO_H"},
+	{"MIC BIAS3 Internal2", NULL, "LDO_H"},
+	{"MIC BIAS3 External", NULL, "LDO_H"},
+	{"MIC BIAS4 External", NULL, "LDO_H"},
+
+	/* ADC connections */
+	{"ADC1", NULL, "AMIC1"},
+	{"ADC2", NULL, "AMIC2"},
+	{"ADC3", NULL, "AMIC3"},
+	{"ADC4", NULL, "AMIC4"},
+	{"ADC5", NULL, "AMIC5"},
+	{"ADC6", NULL, "AMIC6"},
+
+	/* decimator mux (TODO: DMICn, ANCn_FB inputs) */
+	{"DEC1 MUX", "ADC6", "ADC6"},
+	{"DEC1 MUX", NULL, "CDC_CONN"},
+	{"DEC2 MUX", "ADC5", "ADC5"},
+	{"DEC2 MUX", NULL, "CDC_CONN"},
+	{"DEC3 MUX", "ADC4", "ADC4"},
+	{"DEC3 MUX", NULL, "CDC_CONN"},
+	{"DEC4 MUX", "ADC3", "ADC3"},
+	{"DEC4 MUX", NULL, "CDC_CONN"},
+	{"DEC5 MUX", "ADC2", "ADC2"},
+	{"DEC5 MUX", NULL, "CDC_CONN"},
+	{"DEC6 MUX", "ADC1", "ADC1"},
+	{"DEC6 MUX", NULL, "CDC_CONN"},
+	{"DEC7 MUX", "ADC1", "ADC1"},
+	{"DEC7 MUX", "ADC6", "ADC6"},
+	{"DEC7 MUX", NULL, "CDC_CONN"},
+	{"DEC8 MUX", "ADC2", "ADC2"},
+	{"DEC8 MUX", "ADC5", "ADC5"},
+	{"DEC8 MUX", NULL, "CDC_CONN"},
+	{"DEC9 MUX", "ADC2", "ADC2"},
+	{"DEC9 MUX", "ADC3", "ADC3"},
+	{"DEC9 MUX", NULL, "CDC_CONN"},
+	{"DEC10 MUX", "ADC1", "ADC1"},
+	{"DEC10 MUX", "ADC4", "ADC4"},
+	{"DEC10 MUX", NULL, "CDC_CONN"},
+
+	/* SLIMbus TX ports (TODO: the RMIXn loopback inputs of TX3/TX5/TX7) */
+	{"SLIM TX1 MUX", "DEC1", "DEC1 MUX"},
+	{"SLIM TX2 MUX", "DEC2", "DEC2 MUX"},
+	{"SLIM TX3 MUX", "DEC3", "DEC3 MUX"},
+	{"SLIM TX4 MUX", "DEC4", "DEC4 MUX"},
+	{"SLIM TX5 MUX", "DEC5", "DEC5 MUX"},
+	{"SLIM TX6 MUX", "DEC6", "DEC6 MUX"},
+	WCD9320_SLIM_TX_DEC_ROUTES("SLIM TX7 MUX"),
+	WCD9320_SLIM_TX_DEC_ROUTES("SLIM TX8 MUX"),
+	WCD9320_SLIM_TX_DEC_ROUTES("SLIM TX9 MUX"),
+	WCD9320_SLIM_TX_DEC_ROUTES("SLIM TX10 MUX"),
+
+	{"AIF1_CAP Mixer", "SLIM TX1", "SLIM TX1 MUX"},
+	{"AIF1_CAP Mixer", "SLIM TX2", "SLIM TX2 MUX"},
+	{"AIF1_CAP Mixer", "SLIM TX3", "SLIM TX3 MUX"},
+	{"AIF1_CAP Mixer", "SLIM TX4", "SLIM TX4 MUX"},
+	{"AIF1_CAP Mixer", "SLIM TX5", "SLIM TX5 MUX"},
+	{"AIF1_CAP Mixer", "SLIM TX6", "SLIM TX6 MUX"},
+	{"AIF1_CAP Mixer", "SLIM TX7", "SLIM TX7 MUX"},
+	{"AIF1_CAP Mixer", "SLIM TX8", "SLIM TX8 MUX"},
+	{"AIF1_CAP Mixer", "SLIM TX9", "SLIM TX9 MUX"},
+	{"AIF1_CAP Mixer", "SLIM TX10", "SLIM TX10 MUX"},
+
+	{"AIF1 CAP", NULL, "AIF1_CAP Mixer"},
 };
 
 /* DAI operations */
@@ -1854,13 +2853,64 @@ static void wcd9320_slim_stream_free(struct wcd9320_dai_data *dai_data)
 }
 
 /*
- * Interface device part of the vendor wcd9xxx_cfg_slim_sch_rx(): tell each
- * RX port which ports share its channel group, set the water mark and
- * enable the port. Defining and activating the data channels is left to
- * the SLIMbus stream API (see wcd9320_dai_prepare()).
+ * taiko_set_decimator_rate(): set the sample rate of every decimator that
+ * feeds a SLIMbus TX port of this DAI.
+ */
+static int wcd9320_set_decimator_rate(struct snd_soc_dai *dai, u8 rate_val)
+{
+	struct snd_soc_component *comp = dai->component;
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+	struct wcd9320_slim_ch *ch;
+	unsigned int tx_port, val, decimator;
+
+	list_for_each_entry(ch, &wcd->dai[dai->id].slim_ch_list, list) {
+		tx_port = ch->port + 1;
+		if (tx_port < 1 || tx_port > WCD9320_NUM_DECIMATORS) {
+			dev_err(wcd->dev, "invalid SLIM TX%u port for DAI %d\n",
+				tx_port, dai->id);
+			return -EINVAL;
+		}
+
+		val = snd_soc_component_read(comp, WCD9320_A_CDC_CONN_TX_SB_B1_CTL +
+						   (tx_port - 1));
+		decimator = 0;
+
+		if (tx_port <= 6) {
+			val &= 0x0F;
+			if (val == 0x8)
+				decimator = tx_port;
+		} else {
+			val &= 0x1F;
+			if (val >= 0x8 && val <= 0x11)
+				decimator = (val - 0x8) + 1;
+		}
+
+		if (decimator) {
+			/* the SLIM TX port has a decimator as input */
+			snd_soc_component_update_bits(comp,
+				WCD9320_TX_REG(WCD9320_A_CDC_TX1_CLK_FS_CTL, decimator),
+				0x07, rate_val);
+		} else if (val > 0x7) {
+			/* 0 is no signal, 1..7 an RX mixer (RMIXn) */
+			dev_err(wcd->dev, "wrong signal %u to SLIM TX%u\n",
+				val, tx_port);
+			return -EINVAL;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * Interface device part of the vendor wcd9xxx_cfg_slim_sch_rx() and
+ * wcd9xxx_cfg_slim_sch_tx(): tell each port which ports share its channel
+ * group, set the water mark and enable the port. Defining and activating
+ * the data channels is left to the SLIMbus stream API (see
+ * wcd9320_dai_prepare()).
  */
 static int wcd9320_slim_set_hw_params(struct wcd9320 *wcd,
-				      struct wcd9320_dai_data *dai_data)
+				      struct wcd9320_dai_data *dai_data,
+				      int direction)
 {
 	struct slim_stream_config *cfg = &dai_data->sconfig;
 	struct wcd9320_slim_ch *ch;
@@ -1869,7 +2919,7 @@ static int wcd9320_slim_set_hw_params(struct wcd9320 *wcd,
 
 	wcd9320_slim_stream_free(dai_data);
 
-	cfg->direction = SNDRV_PCM_STREAM_PLAYBACK;
+	cfg->direction = direction;
 	cfg->port_mask = 0;
 
 	list_for_each_entry(ch, &dai_data->slim_ch_list, list) {
@@ -1879,7 +2929,8 @@ static int wcd9320_slim_set_hw_params(struct wcd9320 *wcd,
 	}
 
 	if (!cfg->ch_count) {
-		dev_err(wcd->dev, "no SLIM RX port is routed to the DAI\n");
+		dev_err(wcd->dev, "no SLIM %s port is routed to the DAI\n",
+			direction == SNDRV_PCM_STREAM_PLAYBACK ? "RX" : "TX");
 		return -EINVAL;
 	}
 
@@ -1893,18 +2944,40 @@ static int wcd9320_slim_set_hw_params(struct wcd9320 *wcd,
 	list_for_each_entry(ch, &dai_data->slim_ch_list, list) {
 		cfg->chs[i++] = ch->ch_num;
 
-		ret = regmap_write(wcd->if_regmap,
-				   WCD9320_SLIM_PGD_RX_PORT_MULTI_CHNL_0(ch->port),
-				   payload);
-		if (ret < 0)
-			goto err;
+		if (direction == SNDRV_PCM_STREAM_PLAYBACK) {
+			ret = regmap_write(wcd->if_regmap,
+					   WCD9320_SLIM_PGD_RX_PORT_MULTI_CHNL_0(ch->port),
+					   payload);
+			if (ret < 0)
+				goto err;
 
-		/* configure the slave port for water mark and enable */
-		ret = regmap_write(wcd->if_regmap,
-				   WCD9320_SLIM_PGD_RX_PORT_CFG(ch->port),
-				   WCD9320_SLIM_WATER_MARK_VAL);
-		if (ret < 0)
-			goto err;
+			/* configure the slave port for water mark and enable */
+			ret = regmap_write(wcd->if_regmap,
+					   WCD9320_SLIM_PGD_RX_PORT_CFG(ch->port),
+					   WCD9320_SLIM_WATER_MARK_VAL);
+			if (ret < 0)
+				goto err;
+		} else {
+			ret = regmap_write(wcd->if_regmap,
+					   WCD9320_SLIM_PGD_TX_PORT_MULTI_CHNL_0(ch->port),
+					   payload & 0x00FF);
+			if (ret < 0)
+				goto err;
+
+			/* ports 8 to 15 */
+			ret = regmap_write(wcd->if_regmap,
+					   WCD9320_SLIM_PGD_TX_PORT_MULTI_CHNL_1(ch->port),
+					   (payload & 0xFF00) >> 8);
+			if (ret < 0)
+				goto err;
+
+			/* configure the slave port for water mark and enable */
+			ret = regmap_write(wcd->if_regmap,
+					   WCD9320_SLIM_PGD_TX_PORT_CFG(ch->port),
+					   WCD9320_SLIM_WATER_MARK_VAL);
+			if (ret < 0)
+				goto err;
+		}
 	}
 
 	dai_data->sruntime = slim_stream_allocate(wcd->slim, "WCD9320-SLIM");
@@ -1917,48 +2990,91 @@ static int wcd9320_slim_set_hw_params(struct wcd9320 *wcd,
 	return 0;
 
 err:
-	dev_err(wcd->dev, "failed to set up the SLIMbus RX ports: %d\n", ret);
+	dev_err(wcd->dev, "failed to set up the SLIMbus %s ports: %d\n",
+		direction == SNDRV_PCM_STREAM_PLAYBACK ? "RX" : "TX", ret);
 	wcd9320_slim_stream_free(dai_data);
 
 	return ret;
 }
 
-/* taiko_hw_params(), playback on SLIMbus */
+/*
+ * taiko_hw_params(), capture on SLIMbus. The vendor code only sets the
+ * decimator rate here: the TX port sample size (CDC_CONN_TX_SB_Bn_CTL) is
+ * programmed to 16 bit once by taiko_codec_reg_init_val[] and never
+ * changed, so only 16 bit capture is accepted.
+ */
+static int wcd9320_hw_params_capture(struct snd_pcm_hw_params *params,
+				     struct snd_soc_dai *dai, u8 tx_fs_rate)
+{
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(dai->component);
+	struct wcd9320_dai_data *dai_data = &wcd->dai[dai->id];
+	int ret;
+
+	if (dai->id != AIF1_CAP)
+		return -EINVAL;
+
+	if (params_width(params) != 16) {
+		dev_err(wcd->dev, "invalid capture sample width %d\n",
+			params_width(params));
+		return -EINVAL;
+	}
+
+	ret = wcd9320_set_decimator_rate(dai, tx_fs_rate);
+	if (ret)
+		return ret;
+
+	dai_data->sconfig.rate = params_rate(params);
+	dai_data->sconfig.bps = params_width(params);
+
+	return wcd9320_slim_set_hw_params(wcd, dai_data,
+					  SNDRV_PCM_STREAM_CAPTURE);
+}
+
+/* taiko_hw_params() on SLIMbus */
 static int wcd9320_hw_params(struct snd_pcm_substream *substream,
 			     struct snd_pcm_hw_params *params,
 			     struct snd_soc_dai *dai)
 {
 	struct wcd9320 *wcd = snd_soc_component_get_drvdata(dai->component);
 	struct wcd9320_dai_data *dai_data = &wcd->dai[dai->id];
-	u8 rx_fs_rate, bit_sel;
+	u8 tx_fs_rate, rx_fs_rate, bit_sel;
 	int ret;
-
-	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
-		return -EINVAL;
 
 	switch (params_rate(params)) {
 	case 8000:
+		tx_fs_rate = 0x00;
 		rx_fs_rate = 0x00;
 		break;
 	case 16000:
+		tx_fs_rate = 0x01;
 		rx_fs_rate = 0x20;
 		break;
 	case 32000:
+		tx_fs_rate = 0x02;
 		rx_fs_rate = 0x40;
 		break;
 	case 48000:
+		tx_fs_rate = 0x03;
 		rx_fs_rate = 0x60;
 		break;
 	case 96000:
+		tx_fs_rate = 0x04;
 		rx_fs_rate = 0x80;
 		break;
 	case 192000:
+		tx_fs_rate = 0x05;
 		rx_fs_rate = 0xA0;
 		break;
 	default:
 		dev_err(wcd->dev, "invalid sampling rate %d\n", params_rate(params));
 		return -EINVAL;
 	}
+
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+		return wcd9320_hw_params_capture(params, dai, tx_fs_rate);
+
+	if (dai->id != AIF1_PB)
+		return -EINVAL;
 
 	switch (params_width(params)) {
 	case 16:
@@ -1983,7 +3099,8 @@ static int wcd9320_hw_params(struct snd_pcm_substream *substream,
 	dai_data->sconfig.rate = params_rate(params);
 	dai_data->sconfig.bps = params_width(params);
 
-	return wcd9320_slim_set_hw_params(wcd, dai_data);
+	return wcd9320_slim_set_hw_params(wcd, dai_data,
+					  SNDRV_PCM_STREAM_PLAYBACK);
 }
 
 /*
@@ -2034,7 +3151,9 @@ static int wcd9320_dai_hw_free(struct snd_pcm_substream *substream,
 
 /*
  * taiko_set_channel_map() / wcd9xxx_init_slimslave(): slot i is the SLIMbus
- * channel number of RX port 16 + i. TX slots are ignored (no capture yet).
+ * channel number of RX port 16 + i, TX slot i that of TX port i. The machine
+ * driver calls this once per back end with the same complete map, so both
+ * directions are stored whichever DAI it is called on.
  */
 static int wcd9320_set_channel_map(struct snd_soc_dai *dai,
 				   unsigned int tx_num,
@@ -2058,6 +3177,15 @@ static int wcd9320_set_channel_map(struct snd_soc_dai *dai,
 	for (i = 0; i < rx_num; i++)
 		wcd->rx_chs[i].ch_num = rx_slot[i];
 
+	if (tx_slot) {
+		if (tx_num > WCD9320_TX_MAX)
+			tx_num = WCD9320_TX_MAX;
+
+		wcd->num_tx_port = tx_num;
+		for (i = 0; i < tx_num; i++)
+			wcd->tx_chs[i].ch_num = tx_slot[i];
+	}
+
 	return 0;
 }
 
@@ -2068,6 +3196,24 @@ static int wcd9320_get_channel_map(const struct snd_soc_dai *dai,
 	struct wcd9320 *wcd = snd_soc_component_get_drvdata(dai->component);
 	struct wcd9320_slim_ch *ch;
 	unsigned int i = 0;
+
+	/* taiko_get_channel_map(): TX channels for the capture DAI */
+	if (dai->id == AIF1_CAP) {
+		if (!tx_slot || !tx_num) {
+			dev_err(wcd->dev, "invalid tx_slot %p or tx_num %p\n",
+				tx_slot, tx_num);
+			return -EINVAL;
+		}
+
+		list_for_each_entry(ch, &wcd->dai[dai->id].slim_ch_list, list)
+			tx_slot[i++] = ch->ch_num;
+
+		*tx_num = i;
+		if (rx_num)
+			*rx_num = 0;
+
+		return 0;
+	}
 
 	if (!rx_slot || !rx_num) {
 		dev_err(wcd->dev, "invalid rx_slot %p or rx_num %p\n", rx_slot, rx_num);
@@ -2089,7 +3235,9 @@ static int wcd9320_get_channel_map(const struct snd_soc_dai *dai,
  * on MCLK, the clock block and the RX path (they are powered from the PCM
  * prepare), which is the vendor order (AIF widget POST_PMU event comes after
  * the supply widgets). Starting it from .prepare fed the port while the
- * codec clock was still off.
+ * codec clock was still off. The capture DAI does the same: its vendor
+ * AIF widget event (wcd9xxx_cfg_slim_sch_tx()) also runs after the whole
+ * microphone path is powered.
  */
 static int wcd9320_dai_trigger(struct snd_pcm_substream *substream, int cmd,
 			       struct snd_soc_dai *dai)
@@ -2132,6 +3280,21 @@ static struct snd_soc_dai_driver wcd9320_slim_dais[] = {
 			.formats = WCD9320_FORMATS,
 			.rate_min = 8000,
 			.rate_max = 192000,
+			.channels_min = 1,
+			.channels_max = 2,
+		},
+		.ops = &wcd9320_dai_ops,
+	},
+	/* vendor "taiko_tx1" (which allows up to 4 channels and 192 kHz) */
+	[AIF1_CAP] = {
+		.name = "wcd9320_tx1",
+		.id = AIF1_CAP,
+		.capture = {
+			.stream_name = "AIF1 Capture",
+			.rates = WCD9320_TX_RATES,
+			.formats = WCD9320_TX_FORMATS,
+			.rate_min = 8000,
+			.rate_max = 48000,
 			.channels_min = 1,
 			.channels_max = 2,
 		},
@@ -2343,6 +3506,104 @@ static void wcd9320_set_mclk_rate_bits(struct snd_soc_component *comp,
 		snd_soc_component_update_bits(comp, WCD9320_A_CHIP_CTL, 0x06, 0x2);
 }
 
+/*
+ * wcd9xxx_resmgr_get_k_val(): CFILT reference code for a micbias voltage.
+ * LDO_H setting 3 is named both WCD9XXX_LDOH_2P85_V and WCD9XXX_LDOH_3P0_V
+ * in the vendor header; the calculation uses the 3.0 V range for it.
+ */
+static int wcd9320_get_k_val(unsigned int ldoh_v, unsigned int cfilt_mv)
+{
+	unsigned int min_mv, max_mv;
+	int rc;
+
+	switch (ldoh_v) {
+	case 0:	/* 1.95 V */
+		min_mv = 160;
+		max_mv = 1800;
+		break;
+	case 1:	/* 2.35 V */
+		min_mv = 200;
+		max_mv = 2200;
+		break;
+	case 2:	/* 2.75 V */
+		min_mv = 240;
+		max_mv = 2600;
+		break;
+	case 3:	/* 3.0 V */
+		min_mv = 260;
+		max_mv = 2875;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	if (cfilt_mv < min_mv || cfilt_mv > max_mv)
+		return -EINVAL;
+
+	for (rc = 4; rc <= 44; rc++) {
+		min_mv = max_mv * rc / 44;
+		if (min_mv >= cfilt_mv) {
+			rc -= 4;
+			break;
+		}
+	}
+
+	return rc;
+}
+
+/*
+ * taiko_handle_pdata(), micbias part: LDO_H voltage, CFILT reference
+ * voltages, CFILT selection and capless mode of each micbias. The TX front
+ * end part (pdata->amic_settings) is not ported: the vendor device tree
+ * parser never fills it, so those writes do not happen there either.
+ */
+static void wcd9320_micbias_init(struct snd_soc_component *comp)
+{
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+	const struct wcd9320_micbias_cfg *cfg = &wcd->micb;
+	static const u16 cfilt_val_reg[WCD9320_NUM_CFILT] = {
+		WCD9320_A_MICB_CFILT_1_VAL,
+		WCD9320_A_MICB_CFILT_2_VAL,
+		WCD9320_A_MICB_CFILT_3_VAL,
+	};
+	int k[WCD9320_NUM_CFILT];
+	int i;
+
+	for (i = 0; i < WCD9320_NUM_MICBIAS; i++) {
+		if (cfg->cfilt_sel[i] >= WCD9320_NUM_CFILT) {
+			dev_err(wcd->dev, "invalid micbias%d cfilt selection %u\n",
+				i + 1, cfg->cfilt_sel[i]);
+			return;
+		}
+	}
+
+	for (i = 0; i < WCD9320_NUM_CFILT; i++) {
+		k[i] = wcd9320_get_k_val(cfg->ldoh_v, cfg->cfilt_mv[i]);
+		if (k[i] < 0) {
+			dev_err(wcd->dev, "invalid LDO_H setting %u or cfilt%d voltage %u mV\n",
+				cfg->ldoh_v, i + 1, cfg->cfilt_mv[i]);
+			return;
+		}
+	}
+
+	/* set voltage level and always use LDO */
+	snd_soc_component_update_bits(comp, WCD9320_A_LDO_H_MODE_1, 0x0C,
+				      cfg->ldoh_v << 2);
+
+	for (i = 0; i < WCD9320_NUM_CFILT; i++)
+		snd_soc_component_update_bits(comp, cfilt_val_reg[i], 0xFC,
+					      k[i] << 2);
+
+	for (i = 0; i < WCD9320_NUM_MICBIAS; i++)
+		snd_soc_component_update_bits(comp, wcd9320_micb_ctl_reg[i], 0x60,
+					      cfg->cfilt_sel[i] << 5);
+
+	/* set micbias capless mode with tail current */
+	for (i = 0; i < WCD9320_NUM_MICBIAS; i++)
+		snd_soc_component_update_bits(comp, wcd9320_micb_ctl_reg[i], 0x1E,
+					      cfg->ext_cap[i] ? 0x00 : 0x16);
+}
+
 static void wcd9320_codec_init(struct snd_soc_component *comp)
 {
 	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
@@ -2360,11 +3621,13 @@ static void wcd9320_codec_init(struct snd_soc_component *comp)
 		      ARRAY_SIZE(wcd9320_codec_reg_init_val));
 
 	/*
-	 * taiko_handle_pdata(), RX part: bias reference for the CDC_VDDA_RX
-	 * (vdd-rx-h) supply voltage. The micbias, TX front end, DMIC and
-	 * OCP (pdata->ocp is not set from the vendor DT) parts are not
+	 * taiko_handle_pdata(): micbias setup, then the bias reference for
+	 * the CDC_VDDA_RX (vdd-rx-h) supply voltage. The TX front end, DMIC
+	 * and OCP (pdata->ocp is not set from the vendor DT) parts are not
 	 * ported.
 	 */
+	wcd9320_micbias_init(comp);
+
 	if (wcd->rx_h_uv == 1800000)
 		snd_soc_component_write(comp, WCD9320_A_BIAS_REF_CTL, 0x1C);
 	else if (wcd->rx_h_uv == 2200000)
@@ -2397,6 +3660,17 @@ static int wcd9320_codec_probe(struct snd_soc_component *comp)
 	return 0;
 }
 
+static void wcd9320_codec_remove(struct snd_soc_component *comp)
+{
+	struct wcd9320 *wcd = dev_get_drvdata(comp->dev);
+	int i;
+
+	for (i = 0; i < WCD9320_NUM_DECIMATORS; i++)
+		cancel_delayed_work_sync(&wcd->tx_hpf_work[i].dwork);
+
+	wcd->component = NULL;
+}
+
 static int wcd9320_codec_set_sysclk(struct snd_soc_component *comp,
 				    int clk_id, int source,
 				    unsigned int freq, int dir)
@@ -2414,6 +3688,7 @@ static int wcd9320_codec_set_sysclk(struct snd_soc_component *comp,
 
 static const struct snd_soc_component_driver wcd9320_component_drv = {
 	.probe = wcd9320_codec_probe,
+	.remove = wcd9320_codec_remove,
 	.set_sysclk = wcd9320_codec_set_sysclk,
 	.controls = wcd9320_snd_controls,
 	.num_controls = ARRAY_SIZE(wcd9320_snd_controls),
@@ -2653,8 +3928,23 @@ static int wcd9320_device_up(struct wcd9320 *wcd)
 		wcd->rx_chs[i].shift = i;
 		INIT_LIST_HEAD(&wcd->rx_chs[i].list);
 	}
+	/* vendor taiko_tx_chs[] */
+	for (i = 0; i < WCD9320_TX_MAX; i++) {
+		wcd->tx_chs[i].port = i;
+		wcd->tx_chs[i].shift = i;
+		INIT_LIST_HEAD(&wcd->tx_chs[i].list);
+		wcd->tx_port_value[i] = -1;
+	}
 	for (i = 0; i < NUM_CODEC_DAIS; i++)
 		INIT_LIST_HEAD(&wcd->dai[i].slim_ch_list);
+	/* vendor taiko_codec_probe(): TX high pass filter work */
+	for (i = 0; i < WCD9320_NUM_DECIMATORS; i++) {
+		wcd->tx_hpf_work[i].wcd = wcd;
+		wcd->tx_hpf_work[i].decimator = i + 1;
+		wcd->tx_hpf_work[i].tx_hpf_bypass = false;
+		INIT_DELAYED_WORK(&wcd->tx_hpf_work[i].dwork,
+				  wcd9320_tx_hpf_corner_freq_callback);
+	}
 
 	ret = devm_snd_soc_register_component(dev, &wcd9320_component_drv,
 					      wcd9320_slim_dais,
@@ -2681,6 +3971,43 @@ static int wcd9320_supply_voltage(struct device *dev, const char *id)
 	return uv;
 }
 
+/*
+ * Micbias board data, vendor wcd9xxx_dt_parse_micbias_info(). The vendor
+ * property names are read from the codec node; without
+ * "qcom,cdc-micbias-ldoh-v" the values of the Pantech EF60 vendor device
+ * tree are used (LDO_H setting 3, cfilt1 1.8 V, cfilt2/3 2.7 V, micbias1
+ * on cfilt1, micbias2 on cfilt2, micbias3/4 on cfilt3, external bypass
+ * capacitors on micbias1..3).
+ */
+static void wcd9320_parse_micbias(struct wcd9320 *wcd)
+{
+	static const struct wcd9320_micbias_cfg ef60_micbias = {
+		.ldoh_v = 3,
+		.cfilt_mv = { 1800, 2700, 2700 },
+		.cfilt_sel = { 0, 1, 2, 2 },
+		.ext_cap = { true, true, true, false },
+	};
+	struct device_node *np = wcd->dev->of_node;
+	struct wcd9320_micbias_cfg *cfg = &wcd->micb;
+
+	*cfg = ef60_micbias;
+
+	if (of_property_read_u32(np, "qcom,cdc-micbias-ldoh-v", &cfg->ldoh_v))
+		return;
+
+	of_property_read_u32(np, "qcom,cdc-micbias-cfilt1-mv", &cfg->cfilt_mv[0]);
+	of_property_read_u32(np, "qcom,cdc-micbias-cfilt2-mv", &cfg->cfilt_mv[1]);
+	of_property_read_u32(np, "qcom,cdc-micbias-cfilt3-mv", &cfg->cfilt_mv[2]);
+	of_property_read_u32(np, "qcom,cdc-micbias1-cfilt-sel", &cfg->cfilt_sel[0]);
+	of_property_read_u32(np, "qcom,cdc-micbias2-cfilt-sel", &cfg->cfilt_sel[1]);
+	of_property_read_u32(np, "qcom,cdc-micbias3-cfilt-sel", &cfg->cfilt_sel[2]);
+	of_property_read_u32(np, "qcom,cdc-micbias4-cfilt-sel", &cfg->cfilt_sel[3]);
+	cfg->ext_cap[0] = of_property_read_bool(np, "qcom,cdc-micbias1-ext-cap");
+	cfg->ext_cap[1] = of_property_read_bool(np, "qcom,cdc-micbias2-ext-cap");
+	cfg->ext_cap[2] = of_property_read_bool(np, "qcom,cdc-micbias3-ext-cap");
+	cfg->ext_cap[3] = of_property_read_bool(np, "qcom,cdc-micbias4-ext-cap");
+}
+
 static int wcd9320_slim_probe(struct slim_device *slim)
 {
 	struct device *dev = &slim->dev;
@@ -2695,6 +4022,7 @@ static int wcd9320_slim_probe(struct slim_device *slim)
 	wcd->slim = slim;
 	wcd->mclk_rate = WCD9320_MCLK_CLK_9P6MHZ;
 	mutex_init(&wcd->lock);
+	wcd9320_parse_micbias(wcd);
 
 	wcd->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(wcd->reset_gpio))

@@ -714,6 +714,13 @@
 #define WCD9320_SLIM_PGD_RX_PORT_CFG(p)		(0x30 + (p))
 /* 0x180 - 16 * 4 + 4 * port, see wcd9xxx_configure_ports() */
 #define WCD9320_SLIM_PGD_RX_PORT_MULTI_CHNL_0(p)	(0x140 + 4 * (p))
+/* vendor wcd9320.c: TAIKO_SLIM_PGD_PORT_INT_TX_EN0 = PORT_INT_EN0 + 2 */
+#define WCD9320_SLIM_PGD_PORT_INT_TX_EN0	0x32
+/* TX ports are 0..15: 0x050 + port, see wcd9xxx_configure_ports() */
+#define WCD9320_SLIM_PGD_TX_PORT_CFG(p)		(0x50 + (p))
+/* vendor SB_PGD_TX_PORT_MULTI_CHANNEL_0/1() */
+#define WCD9320_SLIM_PGD_TX_PORT_MULTI_CHNL_0(p)	(0x100 + 4 * (p))
+#define WCD9320_SLIM_PGD_TX_PORT_MULTI_CHNL_1(p)	(0x101 + 4 * (p))
 #define WCD9320_SLIM_PGD_MAX_REGISTER		0x3FF
 
 #endif /* __WCD9320_H__ */

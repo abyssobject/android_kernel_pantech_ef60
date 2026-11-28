@@ -80,6 +80,23 @@
 				pinctrl-names = "default";
 				slim-ifc-dev = <&taiko_ifd>;
 				#sound-dai-cells = <1>;
+
+				/*
+				 * Micbias board data, copied from the vendor
+				 * taiko_codec node (same property names): LDO_H
+				 * setting 3, cfilt1 1.8 V, cfilt2/3 2.7 V.
+				 */
+				qcom,cdc-micbias-ldoh-v = <0x3>;
+				qcom,cdc-micbias-cfilt1-mv = <1800>;
+				qcom,cdc-micbias-cfilt2-mv = <2700>;
+				qcom,cdc-micbias-cfilt3-mv = <2700>;
+				qcom,cdc-micbias1-cfilt-sel = <0x0>;
+				qcom,cdc-micbias2-cfilt-sel = <0x1>;
+				qcom,cdc-micbias3-cfilt-sel = <0x2>;
+				qcom,cdc-micbias4-cfilt-sel = <0x2>;
+				qcom,cdc-micbias1-ext-cap;
+				qcom,cdc-micbias2-ext-cap;
+				qcom,cdc-micbias3-ext-cap;
 			};
 		};
 	};
@@ -124,6 +141,10 @@
 					dai@0 {
 						reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
 					};
+
+					dai@1 {
+						reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
+					};
 				};
 			};
 
@@ -162,13 +183,40 @@
 	sound {
 		compatible = "qcom,apq8096-sndcard";
 		model = "ef60";
-		audio-routing = "RX_BIAS", "MCLK";
+		/*
+		 * Microphones as in the vendor qcom,audio-routing (the vendor
+		 * "LDO_H" <- "MCLK" route is inside the codec driver, the
+		 * digital microphones are not supported yet). AMIC3 is the main
+		 * handset microphone (stock "handset-mic" path), AMIC2 the
+		 * headset microphone.
+		 */
+		widgets = "Microphone", "Handset Mic",
+			  "Microphone", "Headset Mic";
+		audio-routing = "RX_BIAS", "MCLK",
+				"AMIC1", "MIC BIAS1 Internal1",
+				"MIC BIAS1 Internal1", "Handset Mic",
+				"AMIC2", "MIC BIAS2 External",
+				"MIC BIAS2 External", "Headset Mic",
+				"AMIC3", "MIC BIAS3 External",
+				"MIC BIAS3 External", "Handset Mic",
+				"AMIC4", "MIC BIAS4 External",
+				"AMIC5", "MIC BIAS4 External",
+				"MIC BIAS4 External", "Handset Mic";
 
 		mm1-dai-link {
 			link-name = "MultiMedia1";
 
 			cpu {
 				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+			};
+		};
+
+		/* own ASM session for capture, so it can run next to MultiMedia1 */
+		mm2-dai-link {
+			link-name = "MultiMedia2";
+
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
 			};
 		};
 
@@ -185,6 +233,22 @@
 
 			codec {
 				sound-dai = <&wcd9320 0>;
+			};
+		};
+
+		slimcap-dai-link {
+			link-name = "SLIM Capture";
+
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_0_TX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing>;
+			};
+
+			codec {
+				sound-dai = <&wcd9320 1>;
 			};
 		};
 	};
