@@ -222,6 +222,13 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 	}
 
 	prtd->pcm_count = snd_pcm_lib_period_bytes(substream);
+	/*
+	 * A prepare (also the one after an underrun) restarts appl_ptr at 0.
+	 * Without this, q6asm_dai_ack() computes appl_ptr - queue_ptr with the
+	 * old queue position, the unsigned difference is huge, and it sends
+	 * write commands until the SMD FIFO is full (-EAGAIN on every write).
+	 */
+	prtd->queue_ptr = 0;
 	/* rate and channels are sent to audio driver */
 	if (prtd->state == Q6ASM_STREAM_RUNNING) {
 		/* clear the previous setup if any  */
