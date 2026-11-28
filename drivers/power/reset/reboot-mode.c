@@ -98,19 +98,6 @@ static unsigned int get_reboot_mode_magic(struct reboot_mode_driver *reboot,
 		if (!strcmp(info->mode, cmd_))
 			return info->magic;
 
-	/*
-	 * ef60: the Pantech bootloader clears the restart reason after reading
-	 * it and drops into fastboot when it finds none. Android passes
-	 * commands that are not modes ("shell" from /system/bin/reboot, "adb",
-	 * "userrequested", ...); with nothing written such a reboot from the
-	 * recovery ended in fastboot (11-28). Treat an unknown command as a
-	 * normal reboot.
-	 */
-	if (of_machine_is_compatible("pantech,ef60"))
-		list_for_each_entry(info, &reboot->head, list)
-			if (!strcmp(info->mode, normal))
-				return info->magic;
-
 	return 0;
 }
 
