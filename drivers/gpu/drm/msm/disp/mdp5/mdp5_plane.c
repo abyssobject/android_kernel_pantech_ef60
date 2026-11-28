@@ -212,6 +212,34 @@ static int mdp5_plane_atomic_check_with_state(struct drm_crtc_state *crtc_state,
 	if (ret)
 		return ret;
 
+	/*
+	 * drm_atomic_helper_suspend() duplicates the plane states and then
+	 * disables everything, which releases the hw pipes and their SMP
+	 * blocks in the global state. The duplicated states committed again
+	 * by drm_atomic_helper_resume() still point at their pipes, so no
+	 * pipe was assigned for them: the planes were scanned out through
+	 * pipes without SMP blocks (INTF underruns on the first frames after
+	 * a system resume, until user space changed the layer set) and every
+	 * later release warned "already released". Forget pipes the global
+	 * state does not give to this plane; they are assigned again below.
+	 * Only a state whose pipe differs from the current one can be stale.
+	 */
+	if (mdp5_state->hwpipe &&
+	    mdp5_state->hwpipe != to_mdp5_plane_state(old_state)->hwpipe) {
+		struct mdp5_global_state *global_state =
+			mdp5_get_global_state(state->state);
+
+		if (IS_ERR(global_state))
+			return PTR_ERR(global_state);
+
+		if (global_state->hwpipe.hwpipe_to_plane[mdp5_state->hwpipe->idx] != plane) {
+			DBG("%s: stale hw pipe %s dropped", plane->name,
+			    mdp5_state->hwpipe->name);
+			mdp5_state->hwpipe = NULL;
+			mdp5_state->r_hwpipe = NULL;
+		}
+	}
+
 	if (plane_enabled(state)) {
 		unsigned int rotation;
 		const struct msm_format *format;
