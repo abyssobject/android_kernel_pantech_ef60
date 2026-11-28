@@ -76,10 +76,27 @@
 				 */
 				clocks = <&pm8941_clkdiv 1>;
 				clock-names = "mclk";
-				pinctrl-0 = <&cdc_mclk_default>;
+				pinctrl-0 = <&cdc_mclk_default>, <&cdc_int_default>;
 				pinctrl-names = "default";
 				slim-ifc-dev = <&taiko_ifd>;
 				#sound-dai-cells = <1>;
+
+				/*
+				 * Codec interrupt line (CDC_INT). Vendor DT: the
+				 * "qcom,wcd9xxx-irq" node has interrupt-parent =
+				 * <&msmgpio>, interrupts = <72 0>, interrupt-names =
+				 * "cdc-int", and the vendor driver requests it with
+				 * IRQF_TRIGGER_HIGH (drivers/mfd/wcd9xxx-irq.c).
+				 */
+				interrupts-extended = <&tlmm 72 IRQ_TYPE_LEVEL_HIGH>;
+				interrupt-names = "intr1";
+
+				/*
+				 * Vendor sound card node: MIC BIAS2 is only switched
+				 * on while a headset is in the jack (the headset
+				 * detection needs it off to measure the plug).
+				 */
+				qcom,cdc-micbias2-headset-only;
 
 				/*
 				 * Micbias board data, copied from the vendor
@@ -176,6 +193,19 @@
 		drive-push-pull;
 		power-source = <PM8941_GPIO_S3>;
 		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+	};
+};
+
+/*
+ * Vendor board-8974-gpiomux.c: GPIO 72 "CDC_INT" is a plain GPIO, 2 mA,
+ * no pull (taiko_int); the codec drives the line.
+ */
+&tlmm {
+	cdc_int_default: cdc-int-default-state {
+		pins = "gpio72";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
 	};
 };
 

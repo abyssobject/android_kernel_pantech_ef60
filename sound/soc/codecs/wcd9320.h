@@ -723,4 +723,40 @@
 #define WCD9320_SLIM_PGD_TX_PORT_MULTI_CHNL_1(p)	(0x101 + 4 * (p))
 #define WCD9320_SLIM_PGD_MAX_REGISTER		0x3FF
 
+/*
+ * Codec interrupts, vendor include/linux/mfd/wcd9xxx/core.h (WCD9XXX_IRQ_*):
+ * interrupt n is bit n % 8 of INTR_{MASK,STATUS,CLEAR,LEVEL}(n / 8). Only
+ * the ones with a handler are listed.
+ */
+#define WCD9320_IRQ_SLIMBUS			0
+#define WCD9320_IRQ_MBHC_JACK_SWITCH		28
+#define WCD9320_NUM_IRQS			31
+#define WCD9320_NUM_IRQ_REGS			4
+
+#include <linux/types.h>
+
+struct snd_soc_component;
+struct wcd9320_mbhc;
+
+/* board data of the headset detection, see wcd9320-mbhc.c */
+struct wcd9320_mbhc_cfg {
+	u32 mclk_rate;		/* 9.6 MHz or 12.288 MHz */
+	u32 micb_mv;		/* voltage of the headset micbias (MIC BIAS2) */
+	u16 cfilt_ctl_reg;	/* MICB_CFILT_n_CTL of that micbias */
+};
+
+/* wcd9320-mbhc.c */
+struct wcd9320_mbhc *wcd9320_mbhc_init(struct snd_soc_component *comp,
+				       const struct wcd9320_mbhc_cfg *cfg);
+void wcd9320_mbhc_start(struct wcd9320_mbhc *mbhc);
+void wcd9320_mbhc_stop(struct wcd9320_mbhc *mbhc);
+void wcd9320_mbhc_jack_switch_irq(struct wcd9320_mbhc *mbhc);
+void wcd9320_mbhc_mclk_on(struct wcd9320_mbhc *mbhc);
+
+/* wcd9320.c, used by the headset detection */
+int wcd9320_mclk_get(struct snd_soc_component *comp);
+void wcd9320_mclk_put(struct snd_soc_component *comp);
+bool wcd9320_hphl_pa_is_on(struct snd_soc_component *comp);
+void wcd9320_set_hs_mic_present(struct snd_soc_component *comp, bool present);
+
 #endif /* __WCD9320_H__ */

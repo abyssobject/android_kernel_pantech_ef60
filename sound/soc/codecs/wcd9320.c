@@ -16,13 +16,18 @@
  *
  * Only Taiko 2.0 parts are supported (chip id minor 0x0001).
  *
+ * Headset plug detection (a reduced MBHC) is in wcd9320-mbhc.c; this file
+ * has the codec interrupt line, the SLIMbus port interrupt and the vendor
+ * "MIC BIAS2 is headset only" handling that go with it.
+ *
  * TODO (not ported yet):
  *  - DMIC, AUX PGA, IIR sidetone, RX mixer loopback to the SLIM TX ports
  *  - AIF2/AIF3 capture DAIs, 24 bit capture
- *  - MBHC / headset detection (and with it the "MIC BIAS2 headset only"
- *    handling and the standalone micbias widgets), HPH impedance detection
- *  - ANC, MAD, VI feedback (AIF4), companders (COMPx Switch)
- *  - interrupts (SLIMbus port over/underflow, PA OCP), SSR / re-enumeration
+ *  - headset buttons, ANC headset detection, the standalone micbias
+ *    widgets, HPH impedance detection (see wcd9320-mbhc.c)
+ *  - ANC, MAD, VI feedback (AIF4)
+ *  - PA over current interrupts, SSR / re-enumeration, system suspend
+ *    (the vendor code makes the codec interrupt a wakeup source)
  *  - AIF2/AIF3 playback DAIs, the RC oscillator clock source
  */
 #include <linux/bitops.h>
@@ -30,11 +35,13 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_irq.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -98,8 +105,17 @@
 #define WCD9320_SLIM_WATER_MARK_VAL	((2 << 1) | 1)
 #define WCD9320_SLIM_NUM_PORT_REG	3
 
-/* vendor TAIKO_HPH_PA_SETTLE_COMP_OFF */
+/* vendor TAIKO_HPH_PA_SETTLE_COMP_ON / TAIKO_HPH_PA_SETTLE_COMP_OFF */
+#define WCD9320_HPH_PA_SETTLE_COMP_ON_US	3000
 #define WCD9320_HPH_PA_SETTLE_US	13000
+
+/* vendor TAIKO_SLIM_IRQ_* (SLIM_PGD_PORT_INT_*_SOURCE register bits) */
+#define WCD9320_SLIM_IRQ_OVERFLOW	BIT(0)
+#define WCD9320_SLIM_IRQ_UNDERFLOW	BIT(1)
+#define WCD9320_SLIM_IRQ_PORT_CLOSED	BIT(2)
+
+/* give up on the interrupt line after this many passes with nothing pending */
+#define WCD9320_IRQ_IDLE_MAX		50
 
 /* vendor wcd9xxx-common.c */
 #define WCD9320_BUCK_VREF_2V		0xFF
@@ -107,6 +123,7 @@
 #define WCD9320_BUCK_SETTLE_TIME_US	50
 #define WCD9320_NCP_SETTLE_TIME_US	50
 #define WCD9320_BUCK_UV_1P8		1800000
+#define WCD9320_BUCK_UV_2P15		2150000
 
 #define WCD9320_CLSH_STATE_IDLE		0
 #define WCD9320_CLSH_STATE_EAR		BIT(0)
@@ -129,6 +146,25 @@ enum {
 	AIF1_PB = 0,
 	AIF1_CAP,
 	NUM_CODEC_DAIS,
+};
+
+/* vendor COMPANDER_*: 0 = speaker (RX7), 1 = HPH (RX1/2), 2 = lineouts (RX3..6) */
+enum {
+	COMPANDER_0 = 0,
+	COMPANDER_1,
+	COMPANDER_2,
+	COMPANDER_MAX,
+};
+
+/* vendor COMPANDER_FS_*: the value of the CDC_COMPn_FS_CFG rate field */
+enum {
+	COMPANDER_FS_8KHZ = 0,
+	COMPANDER_FS_16KHZ,
+	COMPANDER_FS_32KHZ,
+	COMPANDER_FS_48KHZ,
+	COMPANDER_FS_96KHZ,
+	COMPANDER_FS_192KHZ,
+	COMPANDER_FS_MAX,
 };
 
 /* vendor RX_MIX1_INP_SEL_* */
@@ -224,6 +260,28 @@ struct wcd9320 {
 	int buck_users;
 	int cp_users;
 	int ncp_users[WCD9320_NCP_FCLK_LEVEL_MAX];
+
+	/* bandgap and clock block votes ("MCLK" widget, headset detection) */
+	struct mutex clk_lock;
+	int clk_users;
+
+	/* companders, vendor comp_enabled[] / comp_fs[] */
+	int comp_enabled[COMPANDER_MAX];
+	u32 comp_fs[COMPANDER_MAX];
+
+	/* codec interrupt line, vendor drivers/mfd/wcd9xxx-irq.c */
+	int irq;
+	struct mutex irq_lock;	/* protects irq_masks[] and the mask registers */
+	u8 irq_masks[WCD9320_NUM_IRQ_REGS];
+	unsigned int irq_idle;
+
+	/* headset detection */
+	struct wcd9320_mbhc *mbhc;
+	unsigned long hph_pa_on;	/* bit 0: HPHL, bit 1: HPHR */
+	struct mutex micb_lock;	/* protects the three fields below */
+	int micb2_users;
+	bool hs_mic_present;
+	bool micb2_hs_only;
 };
 
 static const char * const wcd9320_supplies[] = {
@@ -277,7 +335,10 @@ static void wcd9320_disable_bg(struct snd_soc_component *comp)
 	usleep_range(100, 200);
 }
 
-/* diagnostic: clear the latched SLIMbus port status (no port interrupt handler yet) */
+/*
+ * diagnostic: clear the latched SLIMbus port status by hand (the interrupt
+ * handler, wcd9320_slimbus_irq(), needs the codec interrupt in the device tree)
+ */
 static struct wcd9320 *wcd9320_diag;
 
 static int wcd9320_clr_port_int_set(const char *val, const struct kernel_param *kp)
@@ -377,43 +438,85 @@ static void wcd9320_disable_clock_block(struct snd_soc_component *comp)
 	usleep_range(50, 60);
 }
 
-/*
+/**
+ * wcd9320_mclk_get - vote for the external clock, the bandgap and the clock block
+ * @comp: codec component
+ *
  * The vendor machine driver has a "MCLK" supply widget that enables the
  * external clock and then calls taiko_mclk_enable(): audio bandgap vote
  * followed by the MCLK clock block. Here the codec owns the clock.
+ *
+ * The votes are counted (vendor wcd9xxx_resmgr_get_bandgap() /
+ * wcd9xxx_resmgr_get_clk_block()): besides the "MCLK" widget the headset
+ * detection needs the clock for its measurements. The vendor MBHC code votes
+ * for the RC oscillator for some of them; here it always uses MCLK.
  */
+int wcd9320_mclk_get(struct snd_soc_component *comp)
+{
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+	int ret = 0;
+
+	mutex_lock(&wcd->clk_lock);
+	if (wcd->clk_users++)
+		goto out;
+
+	ret = clk_prepare_enable(wcd->mclk);
+	if (ret) {
+		dev_err(wcd->dev, "failed to enable MCLK: %d\n", ret);
+		wcd->clk_users--;
+		goto out;
+	}
+	wcd9320_enable_bg_audio(comp);
+	if (clk_rco) {
+		dev_info(wcd->dev, "diagnostic: codec clocked from the RC oscillator\n");
+		wcd9320_enable_rco_block(comp);
+	} else {
+		wcd9320_enable_mclk_block(comp);
+		/* vendor WCD9XXX_EVENT_POST_MCLK_ON notification to MBHC */
+		if (wcd->mbhc)
+			wcd9320_mbhc_mclk_on(wcd->mbhc);
+	}
+out:
+	mutex_unlock(&wcd->clk_lock);
+
+	return ret;
+}
+
+/**
+ * wcd9320_mclk_put - drop a vote taken with wcd9320_mclk_get()
+ * @comp: codec component
+ */
+void wcd9320_mclk_put(struct snd_soc_component *comp)
+{
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+
+	mutex_lock(&wcd->clk_lock);
+	if (WARN_ON(wcd->clk_users <= 0) || --wcd->clk_users)
+		goto out;
+
+	wcd9320_disable_clock_block(comp);
+	/* leave RC oscillator mode (vendor enable_config_mode(resmgr, 0)) */
+	if (snd_soc_component_read(comp, WCD9320_A_RC_OSC_FREQ) & 0x80) {
+		snd_soc_component_update_bits(comp, WCD9320_A_CLK_BUFF_EN1, 0x08, 0x00);
+		snd_soc_component_update_bits(comp, WCD9320_A_BIAS_OSC_BG_CTL, 0x01, 0x00);
+		snd_soc_component_update_bits(comp, WCD9320_A_RC_OSC_FREQ, 0x80, 0x00);
+	}
+	wcd9320_disable_bg(comp);
+	clk_disable_unprepare(wcd->mclk);
+out:
+	mutex_unlock(&wcd->clk_lock);
+}
+
 static int wcd9320_codec_enable_mclk(struct snd_soc_dapm_widget *w,
 				     struct snd_kcontrol *kc, int event)
 {
 	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
-	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
-	int ret;
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		ret = clk_prepare_enable(wcd->mclk);
-		if (ret) {
-			dev_err(wcd->dev, "failed to enable MCLK: %d\n", ret);
-			return ret;
-		}
-		wcd9320_enable_bg_audio(comp);
-		if (clk_rco) {
-			dev_info(wcd->dev, "diagnostic: codec clocked from the RC oscillator\n");
-			wcd9320_enable_rco_block(comp);
-		} else {
-			wcd9320_enable_mclk_block(comp);
-		}
-		break;
+		return wcd9320_mclk_get(comp);
 	case SND_SOC_DAPM_POST_PMD:
-		wcd9320_disable_clock_block(comp);
-		/* leave RC oscillator mode (vendor enable_config_mode(resmgr, 0)) */
-		if (snd_soc_component_read(comp, WCD9320_A_RC_OSC_FREQ) & 0x80) {
-			snd_soc_component_update_bits(comp, WCD9320_A_CLK_BUFF_EN1, 0x08, 0x00);
-			snd_soc_component_update_bits(comp, WCD9320_A_BIAS_OSC_BG_CTL, 0x01, 0x00);
-			snd_soc_component_update_bits(comp, WCD9320_A_RC_OSC_FREQ, 0x80, 0x00);
-		}
-		wcd9320_disable_bg(comp);
-		clk_disable_unprepare(wcd->mclk);
+		wcd9320_mclk_put(comp);
 		break;
 	}
 
@@ -937,7 +1040,209 @@ static int wcd9320_tx_hpf_bypass_put(struct snd_kcontrol *kcontrol,
  * taiko_snd_controls (without the IIR, ANC, MAD and compander controls) and
  * taiko_2_x_analog_gain_controls
  */
+/*
+ * Companders: vendor taiko_get_compander(), taiko_set_compander(),
+ * taiko_config_gain_compander(), taiko_discharge_comp() and
+ * taiko_config_compander().
+ */
+
+/* vendor comp_shift[]: compander 0's clock source is on interpolator 7 */
+static const u8 wcd9320_comp_shift[COMPANDER_MAX] = { 4, 0, 2 };
+
+/* vendor comp_rx_path[]: compander of each interpolator */
+static const u8 wcd9320_comp_rx_path[WCD9320_NUM_INTERPOLATORS] = {
+	COMPANDER_1, COMPANDER_1, COMPANDER_2, COMPANDER_2,
+	COMPANDER_2, COMPANDER_2, COMPANDER_0,
+};
+
+/* vendor comp_samp_params[] */
+static const struct {
+	u8 peak_det_timeout;
+	u8 rms_meter_div_fact;
+	u8 rms_meter_resamp_fact;
+} wcd9320_comp_samp_params[COMPANDER_FS_MAX] = {
+	[COMPANDER_FS_8KHZ]   = { 0x06, 0x09, 0x06 },
+	[COMPANDER_FS_16KHZ]  = { 0x07, 0x0A, 0x0C },
+	[COMPANDER_FS_32KHZ]  = { 0x08, 0x0B, 0x1E },
+	[COMPANDER_FS_48KHZ]  = { 0x09, 0x0B, 0x28 },
+	[COMPANDER_FS_96KHZ]  = { 0x0A, 0x0C, 0x50 },
+	[COMPANDER_FS_192KHZ] = { 0x0B, 0x0C, 0x50 },
+};
+
+static int wcd9320_compander_get(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+	int c = ((struct soc_mixer_control *)kcontrol->private_value)->shift;
+
+	ucontrol->value.integer.value[0] = wcd->comp_enabled[c];
+
+	return 0;
+}
+
+static int wcd9320_compander_put(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+	int c = ((struct soc_mixer_control *)kcontrol->private_value)->shift;
+	int value = !!ucontrol->value.integer.value[0];
+	int changed = wcd->comp_enabled[c] != value;
+
+	wcd->comp_enabled[c] = value;
+
+	/*
+	 * As in the vendor driver the registers are written on every put,
+	 * also when the value did not change.
+	 */
+	if (c == COMPANDER_1 && value) {
+		/* wavegen to 5 msec */
+		snd_soc_component_write(comp, WCD9320_A_RX_HPH_CNP_WG_CTL, 0xDA);
+		snd_soc_component_write(comp, WCD9320_A_RX_HPH_CNP_WG_TIME, 0x15);
+		snd_soc_component_write(comp, WCD9320_A_RX_HPH_BIAS_WG_OCP, 0x2A);
+		/* enable the chopper */
+		snd_soc_component_update_bits(comp, WCD9320_A_RX_HPH_CHOP_CTL,
+					      0x80, 0x80);
+		snd_soc_component_write(comp, WCD9320_A_NCP_DTEST, 0x20);
+	} else if (c == COMPANDER_1) {
+		/* wavegen to 20 msec */
+		snd_soc_component_write(comp, WCD9320_A_RX_HPH_CNP_WG_CTL, 0xDB);
+		snd_soc_component_write(comp, WCD9320_A_RX_HPH_CNP_WG_TIME, 0x58);
+		snd_soc_component_write(comp, WCD9320_A_RX_HPH_BIAS_WG_OCP, 0x1A);
+		/* disable the chopper block */
+		snd_soc_component_update_bits(comp, WCD9320_A_RX_HPH_CHOP_CTL,
+					      0x80, 0x00);
+		snd_soc_component_write(comp, WCD9320_A_NCP_DTEST, 0x10);
+	}
+
+	return changed;
+}
+
+/* taiko_config_gain_compander(): PA gain from the compander or the register */
+static void wcd9320_config_gain_compander(struct snd_soc_component *comp,
+					  int c, bool enable)
+{
+	switch (c) {
+	case COMPANDER_0:
+		snd_soc_component_update_bits(comp, WCD9320_A_SPKR_DRV_GAIN,
+					      BIT(2), enable ? 0 : BIT(2));
+		break;
+	case COMPANDER_1:
+		snd_soc_component_update_bits(comp, WCD9320_A_RX_HPH_L_GAIN,
+					      BIT(5), enable ? 0 : BIT(5));
+		snd_soc_component_update_bits(comp, WCD9320_A_RX_HPH_R_GAIN,
+					      BIT(5), enable ? 0 : BIT(5));
+		break;
+	case COMPANDER_2:
+		snd_soc_component_update_bits(comp, WCD9320_A_RX_LINE_1_GAIN,
+					      BIT(5), enable ? 0 : BIT(5));
+		snd_soc_component_update_bits(comp, WCD9320_A_RX_LINE_3_GAIN,
+					      BIT(5), enable ? 0 : BIT(5));
+		snd_soc_component_update_bits(comp, WCD9320_A_RX_LINE_2_GAIN,
+					      BIT(5), enable ? 0 : BIT(5));
+		snd_soc_component_update_bits(comp, WCD9320_A_RX_LINE_4_GAIN,
+					      BIT(5), enable ? 0 : BIT(5));
+		break;
+	}
+}
+
+/* taiko_config_compander(): event of the "COMPn_CLK" supply widgets */
+static int wcd9320_config_compander(struct snd_soc_dapm_widget *w,
+				    struct snd_kcontrol *kc, int event)
+{
+	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+	const int c = w->shift;
+	const unsigned int base = c * 8;
+	unsigned int rate = wcd->comp_fs[c];
+	unsigned int mask, enable_mask;
+
+	if (!wcd->comp_enabled[c])
+		return 0;
+
+	if (rate >= COMPANDER_FS_MAX)
+		rate = COMPANDER_FS_48KHZ;
+
+	/* compander 0 has a single channel */
+	mask = (c == COMPANDER_0 ? 0x01 : 0x03) << wcd9320_comp_shift[c];
+	enable_mask = (c == COMPANDER_0 ? 0x02 : 0x03);
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		/* set the compander sample rate */
+		snd_soc_component_update_bits(comp, WCD9320_A_CDC_COMP0_FS_CFG + base,
+					      0x07, rate);
+		/* set the static gain offset for the HPH path */
+		if (c == COMPANDER_1)
+			snd_soc_component_update_bits(comp,
+					WCD9320_A_CDC_COMP0_B4_CTL + base, 0x80,
+					wcd->buck_uv == WCD9320_BUCK_UV_2P15 ?
+					0x00 : 0x80);
+		/* enable the RX interpolation path compander clocks */
+		snd_soc_component_update_bits(comp, WCD9320_A_CDC_CLK_RX_B2_CTL,
+					      mask, mask);
+		/* toggle the compander reset bits */
+		snd_soc_component_update_bits(comp, WCD9320_A_CDC_CLK_OTHR_RESET_B2_CTL,
+					      mask, mask);
+		snd_soc_component_update_bits(comp, WCD9320_A_CDC_CLK_OTHR_RESET_B2_CTL,
+					      mask, 0);
+
+		/* set the gain source to the compander */
+		wcd9320_config_gain_compander(comp, c, true);
+
+		/* compander enable */
+		snd_soc_component_update_bits(comp, WCD9320_A_CDC_COMP0_B1_CTL + base,
+					      enable_mask, enable_mask);
+
+		/*
+		 * taiko_discharge_comp(): level meter DIV factor to 5, RMS
+		 * meter sampling to 0x01, then the worst case compander CnP
+		 * sleep timeout.
+		 */
+		snd_soc_component_update_bits(comp, WCD9320_A_CDC_COMP0_B2_CTL + base,
+					      0xF0, 0x05 << 4);
+		snd_soc_component_write(comp, WCD9320_A_CDC_COMP0_B3_CTL + base, 0x01);
+		usleep_range(3000, 3100);
+
+		/* set the sample rate dependent parameters */
+		snd_soc_component_write(comp, WCD9320_A_CDC_COMP0_B3_CTL + base,
+				wcd9320_comp_samp_params[rate].rms_meter_resamp_fact);
+		snd_soc_component_update_bits(comp, WCD9320_A_CDC_COMP0_B2_CTL + base,
+				0xF0,
+				wcd9320_comp_samp_params[rate].rms_meter_div_fact << 4);
+		snd_soc_component_update_bits(comp, WCD9320_A_CDC_COMP0_B2_CTL + base,
+				0x0F,
+				wcd9320_comp_samp_params[rate].peak_det_timeout);
+		break;
+	case SND_SOC_DAPM_PRE_PMD:
+		/* disable the compander */
+		snd_soc_component_update_bits(comp, WCD9320_A_CDC_COMP0_B1_CTL + base,
+					      enable_mask, 0x00);
+		/* toggle the compander reset bits */
+		snd_soc_component_update_bits(comp, WCD9320_A_CDC_CLK_OTHR_RESET_B2_CTL,
+					      mask, mask);
+		snd_soc_component_update_bits(comp, WCD9320_A_CDC_CLK_OTHR_RESET_B2_CTL,
+					      mask, 0);
+		/* turn off the clock for the compander in pair */
+		snd_soc_component_update_bits(comp, WCD9320_A_CDC_CLK_RX_B2_CTL,
+					      mask, 0);
+		/* set the gain source to the register */
+		wcd9320_config_gain_compander(comp, c, false);
+		break;
+	}
+
+	return 0;
+}
+
 static const struct snd_kcontrol_new wcd9320_snd_controls[] = {
+	SOC_SINGLE_EXT("COMP0 Switch", SND_SOC_NOPM, COMPANDER_0, 1, 0,
+		       wcd9320_compander_get, wcd9320_compander_put),
+	SOC_SINGLE_EXT("COMP1 Switch", SND_SOC_NOPM, COMPANDER_1, 1, 0,
+		       wcd9320_compander_get, wcd9320_compander_put),
+	SOC_SINGLE_EXT("COMP2 Switch", SND_SOC_NOPM, COMPANDER_2, 1, 0,
+		       wcd9320_compander_get, wcd9320_compander_put),
+
 	SOC_SINGLE_S8_TLV("RX1 Digital Volume", WCD9320_A_CDC_RX1_VOL_CTL_B2_CTL,
 			  -84, 40, digital_gain),
 	SOC_SINGLE_S8_TLV("RX2 Digital Volume", WCD9320_A_CDC_RX2_VOL_CTL_B2_CTL,
@@ -1646,9 +1951,25 @@ static const u16 wcd9320_cfilt_ctl_reg[WCD9320_NUM_CFILT] = {
 };
 
 /*
- * wcd9xxx_resmgr_cfilt_get() / wcd9xxx_resmgr_cfilt_put(), without the
- * notifications to MBHC.
+ * The MBHC part of wcd9xxx_resmgr_cfilt_get() / wcd9xxx_resmgr_cfilt_put():
+ * WCD9XXX_EVENT_PRE_CFILT_n_ON and WCD9XXX_EVENT_POST_CFILT_n_OFF make
+ * wcd9xxx_codec_switch_cfilt_mode() put the CFILT of the headset micbias
+ * (MIC BIAS2) in slow mode while audio uses it and back in fast mode, which
+ * the headset detection wants, afterwards.
  */
+static void wcd9320_mbhc_cfilt_mode(struct snd_soc_component *comp,
+				    unsigned int sel, bool fast)
+{
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+
+	if (!wcd->mbhc || sel != wcd->micb.cfilt_sel[1])
+		return;
+
+	snd_soc_component_update_bits(comp, wcd9320_cfilt_ctl_reg[sel],
+				      0x40, fast ? 0x00 : 0x40);
+}
+
+/* wcd9xxx_resmgr_cfilt_get() / wcd9xxx_resmgr_cfilt_put() */
 static void wcd9320_cfilt_get(struct snd_soc_component *comp, unsigned int sel)
 {
 	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
@@ -1656,9 +1977,11 @@ static void wcd9320_cfilt_get(struct snd_soc_component *comp, unsigned int sel)
 	if (sel >= WCD9320_NUM_CFILT)
 		return;
 
-	if (wcd->cfilt_users[sel]++ == 0)
+	if (wcd->cfilt_users[sel]++ == 0) {
+		wcd9320_mbhc_cfilt_mode(comp, sel, false);
 		snd_soc_component_update_bits(comp, wcd9320_cfilt_ctl_reg[sel],
 					      0x80, 0x80);
+	}
 }
 
 static void wcd9320_cfilt_put(struct snd_soc_component *comp, unsigned int sel)
@@ -1671,9 +1994,11 @@ static void wcd9320_cfilt_put(struct snd_soc_component *comp, unsigned int sel)
 	if (WARN_ON(wcd->cfilt_users[sel] == 0))
 		return;
 
-	if (--wcd->cfilt_users[sel] == 0)
+	if (--wcd->cfilt_users[sel] == 0) {
 		snd_soc_component_update_bits(comp, wcd9320_cfilt_ctl_reg[sel],
 					      0x80, 0x00);
+		wcd9320_mbhc_cfilt_mode(comp, sel, true);
+	}
 }
 
 static const u16 wcd9320_micb_ctl_reg[WCD9320_NUM_MICBIAS] = {
@@ -1691,17 +2016,72 @@ static const u16 wcd9320_micb_int_rbias_reg[WCD9320_NUM_MICBIAS] = {
 };
 
 /*
- * taiko_codec_enable_micbias(). Not ported: the notifications to MBHC and,
- * because MBHC never starts here, the "MIC BIAS2 is headset only"
- * conditional enable (vendor qcom,cdc-micbias2-headset-only): MIC BIAS2 is
- * switched like the other ones.
+ * The enable bit of MICB_n_CTL, as taiko_codec_enable_micbias() handles it.
+ *
+ * While the headset detection runs (vendor taiko->mbhc_started) the users of
+ * MIC BIAS2 are counted and, with "qcom,cdc-micbias2-headset-only" (vendor
+ * micbias.bias2_is_headset_only, wcd9xxx_resmgr_add_cond_update_bits() with
+ * WCD9XXX_COND_HPH_MIC), the bias is only switched on while a plug with a
+ * microphone is in the jack: the detection measures the microphone line
+ * with a small current source and needs the bias off for that.
+ */
+static void wcd9320_micb_enable(struct snd_soc_component *comp, unsigned int micb,
+				unsigned int shift, bool enable)
+{
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+	unsigned int reg = wcd9320_micb_ctl_reg[micb];
+
+	if (micb != 1 || !wcd->mbhc) {
+		snd_soc_component_update_bits(comp, reg, BIT(shift),
+					      enable ? BIT(shift) : 0);
+		return;
+	}
+
+	mutex_lock(&wcd->micb_lock);
+	if (enable) {
+		if (++wcd->micb2_users == 1 &&
+		    (!wcd->micb2_hs_only || wcd->hs_mic_present))
+			snd_soc_component_update_bits(comp, reg, BIT(shift),
+						      BIT(shift));
+	} else if (wcd->micb2_users > 0 && --wcd->micb2_users == 0) {
+		snd_soc_component_update_bits(comp, reg, BIT(shift), 0);
+	}
+	mutex_unlock(&wcd->micb_lock);
+}
+
+/**
+ * wcd9320_set_hs_mic_present - the plug in the jack has / has no microphone
+ * @comp: codec component
+ * @present: a headset microphone is present
+ *
+ * Vendor wcd9xxx_resmgr_cond_update_cond(WCD9XXX_COND_HPH_MIC): switch
+ * MIC BIAS2 if it is in use and "headset only".
+ */
+void wcd9320_set_hs_mic_present(struct snd_soc_component *comp, bool present)
+{
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+
+	mutex_lock(&wcd->micb_lock);
+	if (wcd->hs_mic_present != present) {
+		wcd->hs_mic_present = present;
+		if (wcd->micb2_hs_only && wcd->micb2_users > 0)
+			snd_soc_component_update_bits(comp, WCD9320_A_MICB_2_CTL,
+						      BIT(7), present ? BIT(7) : 0);
+	}
+	mutex_unlock(&wcd->micb_lock);
+}
+
+/*
+ * taiko_codec_enable_micbias(). Of the notifications to MBHC only the CFILT
+ * mode switch is ported (wcd9320_mbhc_cfilt_mode()); the others restart the
+ * button polling or switch the micbias to VDDIO, which are not ported.
  */
 static int wcd9320_codec_enable_micbias(struct snd_soc_dapm_widget *w,
 					struct snd_kcontrol *kc, int event)
 {
 	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
 	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
-	unsigned int micb, micb_ctl_reg, micb_int_reg, cfilt_sel;
+	unsigned int micb, micb_int_reg, cfilt_sel;
 
 	if (strstr(w->name, "MIC BIAS1")) {
 		micb = 0;
@@ -1716,7 +2096,6 @@ static int wcd9320_codec_enable_micbias(struct snd_soc_dapm_widget *w,
 		return -EINVAL;
 	}
 
-	micb_ctl_reg = wcd9320_micb_ctl_reg[micb];
 	micb_int_reg = wcd9320_micb_int_rbias_reg[micb];
 	cfilt_sel = wcd->micb.cfilt_sel[micb];
 
@@ -1734,14 +2113,13 @@ static int wcd9320_codec_enable_micbias(struct snd_soc_dapm_widget *w,
 			/* if not internal, write the register default value */
 			snd_soc_component_write(comp, micb_int_reg, 0x24);
 
-		snd_soc_component_update_bits(comp, micb_ctl_reg,
-					      BIT(w->shift), BIT(w->shift));
+		wcd9320_micb_enable(comp, micb, w->shift, true);
 		break;
 	case SND_SOC_DAPM_POST_PMU:
 		usleep_range(5000, 5100);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
-		snd_soc_component_update_bits(comp, micb_ctl_reg, BIT(w->shift), 0);
+		wcd9320_micb_enable(comp, micb, w->shift, false);
 
 		if (strstr(w->name, "Internal1"))
 			snd_soc_component_update_bits(comp, micb_int_reg, 0x80, 0x00);
@@ -2088,27 +2466,51 @@ static int wcd9320_hphr_dac_event(struct snd_soc_dapm_widget *w,
 }
 
 /*
- * taiko_hph_pa_event(), high_perf_mode = 1 and compander off. The vendor
- * PRE_PMU / POST_PMD notifications to MBHC are not ported.
+ * taiko_hph_pa_event(), high_perf_mode = 1. Of the vendor PRE_PMU /
+ * POST_PMD notifications to MBHC only the "HPH PA is on" state is kept
+ * (mbhc->event_state): the plug type measurement cannot use the HPHL
+ * status while that amplifier runs. The switch of the headset micbias to
+ * VDDIO that the vendor MBHC does while a HPH PA is on belongs to the
+ * button polling, which is not ported.
  */
 static int wcd9320_hph_pa_event(struct snd_soc_dapm_widget *w,
 				struct snd_kcontrol *kc, int event)
 {
 	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+	/* HPHL is bit 5 of RX_HPH_CNP_EN, HPHR bit 4 */
+	unsigned int pa = (w->shift == 5) ? 0 : 1;
+	unsigned int pa_settle_time = WCD9320_HPH_PA_SETTLE_US;
+
+	if (wcd->comp_enabled[COMPANDER_1])
+		pa_settle_time = WCD9320_HPH_PA_SETTLE_COMP_ON_US;
 
 	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		set_bit(pa, &wcd->hph_pa_on);
+		break;
 	case SND_SOC_DAPM_POST_PMU:
-		usleep_range(WCD9320_HPH_PA_SETTLE_US,
-			     WCD9320_HPH_PA_SETTLE_US + 1000);
+		usleep_range(pa_settle_time, pa_settle_time + 1000);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
-		usleep_range(WCD9320_HPH_PA_SETTLE_US,
-			     WCD9320_HPH_PA_SETTLE_US + 1000);
+		usleep_range(pa_settle_time, pa_settle_time + 1000);
+		clear_bit(pa, &wcd->hph_pa_on);
 		wcd9320_hph_class_ab(comp, false);
 		break;
 	}
 
 	return 0;
+}
+
+/**
+ * wcd9320_hphl_pa_is_on - the left headphone amplifier is (being) enabled
+ * @comp: codec component
+ */
+bool wcd9320_hphl_pa_is_on(struct snd_soc_component *comp)
+{
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+
+	return test_bit(0, &wcd->hph_pa_on);
 }
 
 /* taiko_lineout_dac_event() */
@@ -2292,7 +2694,7 @@ static const struct snd_soc_dapm_widget wcd9320_dapm_widgets[] = {
 	/* Headphone */
 	SND_SOC_DAPM_OUTPUT("HEADPHONE"),
 	SND_SOC_DAPM_PGA_E("HPHL", WCD9320_A_RX_HPH_CNP_EN, 5, 0, NULL, 0,
-			   wcd9320_hph_pa_event,
+			   wcd9320_hph_pa_event, SND_SOC_DAPM_PRE_PMU |
 			   SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_MIXER_E("HPHL DAC", WCD9320_A_RX_HPH_L_DAC_CTL, 7, 0,
 			     hphl_switch, ARRAY_SIZE(hphl_switch),
@@ -2300,7 +2702,7 @@ static const struct snd_soc_dapm_widget wcd9320_dapm_widgets[] = {
 			     SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
 			     SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_PGA_E("HPHR", WCD9320_A_RX_HPH_CNP_EN, 4, 0, NULL, 0,
-			   wcd9320_hph_pa_event,
+			   wcd9320_hph_pa_event, SND_SOC_DAPM_PRE_PMU |
 			   SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_DAC_E("HPHR DAC", NULL, WCD9320_A_RX_HPH_R_DAC_CTL, 7, 0,
 			   wcd9320_hphr_dac_event,
@@ -2421,6 +2823,17 @@ static const struct snd_soc_dapm_widget wcd9320_dapm_widgets[] = {
 	SND_SOC_DAPM_SUPPLY("RX_BIAS", SND_SOC_NOPM, 0, 0,
 			    wcd9320_codec_enable_rx_bias,
 			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+
+	/* companders; they only do something with "COMPn Switch" on */
+	SND_SOC_DAPM_SUPPLY("COMP0_CLK", SND_SOC_NOPM, COMPANDER_0, 0,
+			    wcd9320_config_compander,
+			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_SUPPLY("COMP1_CLK", SND_SOC_NOPM, COMPANDER_1, 0,
+			    wcd9320_config_compander,
+			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_SUPPLY("COMP2_CLK", SND_SOC_NOPM, COMPANDER_2, 0,
+			    wcd9320_config_compander,
+			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_PRE_PMD),
 
 	/*
 	 * Lineout, ear and HPH PA mixers.
@@ -2615,6 +3028,12 @@ static const struct snd_soc_dapm_route wcd9320_audio_map[] = {
 	{"LINEOUT4 DAC", NULL, "RX_BIAS"},
 	{"SPK DAC", NULL, "RX_BIAS"},
 
+	{"RX7 MIX1", NULL, "COMP0_CLK"},
+	{"RX1 MIX1", NULL, "COMP1_CLK"},
+	{"RX2 MIX1", NULL, "COMP1_CLK"},
+	{"RX3 MIX1", NULL, "COMP2_CLK"},
+	{"RX5 MIX1", NULL, "COMP2_CLK"},
+
 	{"RX1 MIX1", NULL, "RX1 MIX1 INP1"},
 	{"RX1 MIX1", NULL, "RX1 MIX1 INP2"},
 	{"RX1 MIX1", NULL, "RX1 MIX1 INP3"},
@@ -2785,6 +3204,11 @@ static int wcd9320_set_interpolator_rate(struct snd_soc_dai *dai, u8 rate_val)
 				fs_reg = WCD9320_A_CDC_RX1_B5_CTL + 8 * j;
 				snd_soc_component_update_bits(comp, fs_reg,
 							      0xE0, rate_val);
+				/*
+				 * the vendor COMPANDER_FS_* value passed along
+				 * with the rate is the rate field itself
+				 */
+				wcd->comp_fs[wcd9320_comp_rx_path[j]] = rate_val >> 5;
 			}
 
 			/* RX1 and RX2 have three CONN registers, the rest two */
@@ -3639,23 +4063,291 @@ static void wcd9320_codec_init(struct snd_soc_component *comp)
 
 	/*
 	 * taiko_slim_interface_init_reg(): unmask the port interrupts of the
-	 * interface device. Nothing handles them yet (TODO: SLIMbus IRQ).
+	 * interface device, handled by wcd9320_slimbus_irq() if the codec
+	 * interrupt line is described in the device tree.
 	 */
 	for (i = 0; i < WCD9320_SLIM_NUM_PORT_REG; i++)
 		regmap_write(wcd->if_regmap, WCD9320_SLIM_PGD_PORT_INT_EN0 + i, 0xFF);
 }
 
+/*
+ * Codec interrupt line: vendor drivers/mfd/wcd9xxx-irq.c. The vendor code
+ * registers an interrupt controller ("qcom,wcd9xxx-irq") with one nested
+ * interrupt per source; with only two sources in use here the handlers are
+ * called directly from the threaded handler of the line.
+ */
+
+/* wcd9xxx_irq_sync_unlock(): unmask / mask one source */
+static void wcd9320_irq_enable(struct wcd9320 *wcd, unsigned int irq, bool enable)
+{
+	unsigned int reg = irq / BITS_PER_BYTE;
+	u8 bit = BIT(irq % BITS_PER_BYTE);
+
+	if (!wcd->irq)
+		return;
+
+	mutex_lock(&wcd->irq_lock);
+	if (enable)
+		wcd->irq_masks[reg] &= ~bit;
+	else
+		wcd->irq_masks[reg] |= bit;
+	regmap_write(wcd->regmap, WCD9320_A_INTR_MASK0 + reg, wcd->irq_masks[reg]);
+	mutex_unlock(&wcd->irq_lock);
+}
+
+/*
+ * taiko_slimbus_irq(): SLIMbus port over/underflow and port closed.
+ *
+ * Deviations: the vendor handler uses "port closed" to wait for the ports
+ * when a stream is torn down (dai[].ch_mask / dai_wait), which the mainline
+ * SLIMbus stream API does not need. It also leaves the status of a port
+ * whose interrupt is not enabled latched; here every reported status bit is
+ * cleared, so a level interrupt cannot stay asserted because of it.
+ */
+static void wcd9320_slimbus_irq(struct wcd9320 *wcd)
+{
+	unsigned long status = 0;
+	unsigned int val, int_val, reg;
+	unsigned int i, j, port_id;
+	bool tx;
+
+	for (i = 0; i < 4; i++) {
+		val = 0;
+		regmap_read(wcd->if_regmap,
+			    WCD9320_SLIM_PGD_PORT_INT_STATUS_RX_0 + i, &val);
+		status |= (unsigned long)(val & 0xff) << (8 * i);
+	}
+
+	for_each_set_bit(j, &status, 32) {
+		tx = j >= 16;
+		port_id = tx ? j - 16 : j;
+		reg = (tx ? WCD9320_SLIM_PGD_PORT_INT_TX_EN0 :
+			    WCD9320_SLIM_PGD_PORT_INT_EN0) + port_id / 8;
+
+		val = 0;
+		regmap_read(wcd->if_regmap,
+			    WCD9320_SLIM_PGD_PORT_INT_RX_SOURCE0 + j, &val);
+		int_val = 0;
+		if (val)
+			regmap_read(wcd->if_regmap, reg, &int_val);
+
+		/*
+		 * Ignore interrupts for ports for which the interrupts are
+		 * not specifically enabled.
+		 */
+		if (val && (int_val & BIT(port_id % 8))) {
+			if (val & WCD9320_SLIM_IRQ_OVERFLOW)
+				dev_err_ratelimited(wcd->dev,
+					"overflow error on %s port %u, value %x\n",
+					tx ? "TX" : "RX", port_id, val);
+			if (val & WCD9320_SLIM_IRQ_UNDERFLOW)
+				dev_err_ratelimited(wcd->dev,
+					"underflow error on %s port %u, value %x\n",
+					tx ? "TX" : "RX", port_id, val);
+			/*
+			 * Disable the interrupt of a port with an error; it
+			 * is enabled again when the next stream starts
+			 * (wcd9320_codec_enable_int_port()).
+			 */
+			if (val & (WCD9320_SLIM_IRQ_OVERFLOW |
+				   WCD9320_SLIM_IRQ_UNDERFLOW))
+				regmap_write(wcd->if_regmap, reg,
+					     int_val ^ BIT(port_id % 8));
+			if (val & WCD9320_SLIM_IRQ_PORT_CLOSED)
+				dev_dbg(wcd->dev, "%s port %u closed, value %x\n",
+					tx ? "TX" : "RX", port_id, val);
+		}
+
+		regmap_write(wcd->if_regmap,
+			     WCD9320_SLIM_PGD_PORT_INT_CLR_RX_0 + j / 8,
+			     BIT(j % 8));
+	}
+}
+
+/* wcd9xxx_irq_thread() */
+static irqreturn_t wcd9320_irq_thread(int irq, void *data)
+{
+	struct wcd9320 *wcd = data;
+	struct wcd9320_mbhc *mbhc;
+	u8 status[WCD9320_NUM_IRQ_REGS];
+	unsigned int val;
+	bool pending = false;
+	int i, ret;
+
+	for (i = 0; i < WCD9320_NUM_IRQ_REGS; i++) {
+		ret = regmap_read(wcd->regmap, WCD9320_A_INTR_STATUS0 + i, &val);
+		if (ret) {
+			dev_err(wcd->dev,
+				"failed to read the interrupt status (%d), interrupt disabled\n",
+				ret);
+			disable_irq_nosync(irq);
+			return IRQ_NONE;
+		}
+		/* apply masking */
+		mutex_lock(&wcd->irq_lock);
+		status[i] = val & ~wcd->irq_masks[i];
+		mutex_unlock(&wcd->irq_lock);
+		if (status[i])
+			pending = true;
+	}
+
+	if (!pending) {
+		/*
+		 * Not in the vendor code: the line is level triggered, so if
+		 * it is asserted with nothing to handle (wrong GPIO or
+		 * polarity in the device tree, floating line) this thread
+		 * would spin. Give up on the interrupt in that case.
+		 */
+		if (++wcd->irq_idle > WCD9320_IRQ_IDLE_MAX) {
+			dev_err(wcd->dev,
+				"interrupt line asserted with nothing pending, interrupt disabled\n");
+			disable_irq_nosync(irq);
+		}
+		return IRQ_NONE;
+	}
+	wcd->irq_idle = 0;
+
+	/*
+	 * Dispatch in the order of the vendor interrupt table (intr_tbl_v2):
+	 * SLIMbus first, cleared after its handler, then the MBHC jack
+	 * switch, cleared before its handler.
+	 */
+	if (status[0] & BIT(WCD9320_IRQ_SLIMBUS)) {
+		wcd9320_slimbus_irq(wcd);
+		regmap_write(wcd->regmap, WCD9320_A_INTR_CLEAR0,
+			     BIT(WCD9320_IRQ_SLIMBUS));
+		status[0] &= ~BIT(WCD9320_IRQ_SLIMBUS);
+	}
+
+	i = WCD9320_IRQ_MBHC_JACK_SWITCH / BITS_PER_BYTE;
+	val = BIT(WCD9320_IRQ_MBHC_JACK_SWITCH % BITS_PER_BYTE);
+	if (status[i] & val) {
+		regmap_write(wcd->regmap, WCD9320_A_INTR_CLEAR0 + i, val);
+		mbhc = READ_ONCE(wcd->mbhc);
+		if (mbhc)
+			wcd9320_mbhc_jack_switch_irq(mbhc);
+		status[i] &= ~val;
+	}
+
+	/* failsafe: clear an unmasked interrupt nothing handles */
+	for (i = 0; i < WCD9320_NUM_IRQ_REGS; i++) {
+		if (!status[i])
+			continue;
+		dev_warn_ratelimited(wcd->dev, "unhandled interrupt, status%d 0x%02x\n",
+				     i, status[i]);
+		regmap_write(wcd->regmap, WCD9320_A_INTR_CLEAR0 + i, status[i]);
+	}
+
+	return IRQ_HANDLED;
+}
+
+/*
+ * wcd9xxx_irq_init() and taiko_setup_irqs(). A missing or unusable
+ * interrupt is not an error: playback and capture do not need it, only the
+ * headset detection and the SLIMbus port error reports do.
+ */
+static void wcd9320_irq_init(struct wcd9320 *wcd)
+{
+	struct device *dev = wcd->dev;
+	int irq, i, ret;
+
+	irq = of_irq_get(dev->of_node, 0);
+	if (irq <= 0) {
+		dev_warn(dev, "no codec interrupt (%d): no headset detection\n", irq);
+		return;
+	}
+
+	/*
+	 * Mask all the interrupts. Only the SLIMbus interrupt is level
+	 * triggered, all other ones are edge triggered.
+	 */
+	for (i = 0; i < WCD9320_NUM_IRQS; i++)
+		wcd->irq_masks[i / BITS_PER_BYTE] |= BIT(i % BITS_PER_BYTE);
+
+	for (i = 0; i < WCD9320_NUM_IRQ_REGS; i++) {
+		regmap_write(wcd->regmap, WCD9320_A_INTR_LEVEL0 + i,
+			     i == 0 ? BIT(WCD9320_IRQ_SLIMBUS) : 0);
+		regmap_write(wcd->regmap, WCD9320_A_INTR_MASK0 + i,
+			     wcd->irq_masks[i]);
+	}
+
+	ret = devm_request_threaded_irq(dev, irq, NULL, wcd9320_irq_thread,
+					IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
+					"wcd9320", wcd);
+	if (ret) {
+		dev_warn(dev, "failed to request interrupt %d (%d): no headset detection\n",
+			 irq, ret);
+		return;
+	}
+	wcd->irq = irq;
+
+	wcd9320_irq_enable(wcd, WCD9320_IRQ_SLIMBUS, true);
+}
+
+/* diagnostic: keep the headset detection (MBHC) off */
+static bool jack_detect = true;
+module_param(jack_detect, bool, 0444);
+MODULE_PARM_DESC(jack_detect, "enable the headset plug detection (default on)");
+
+/*
+ * Start the headset detection: vendor taiko_codec_probe() ->
+ * wcd9xxx_mbhc_init() and, from the machine driver, taiko_hs_detect() ->
+ * wcd9xxx_mbhc_start(). The mainline machine driver in use (apq8096) sets up
+ * no jack, so the jack is created by the codec. Failures only cost the
+ * headset detection.
+ */
+static void wcd9320_mbhc_probe(struct snd_soc_component *comp)
+{
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
+	unsigned int sel = wcd->micb.cfilt_sel[1];
+	struct wcd9320_mbhc_cfg cfg = { };
+	struct wcd9320_mbhc *mbhc;
+
+	if (!wcd->irq)
+		return;
+
+	if (!jack_detect) {
+		dev_info(wcd->dev, "headset detection disabled (jack_detect=0)\n");
+		return;
+	}
+
+	if (sel >= WCD9320_NUM_CFILT)
+		return;
+
+	/* vendor mbhc_cfg: .micbias = MBHC_MICBIAS2, .mclk_rate */
+	cfg.mclk_rate = wcd->mclk_rate;
+	cfg.micb_mv = wcd->micb.cfilt_mv[sel];
+	cfg.cfilt_ctl_reg = wcd9320_cfilt_ctl_reg[sel];
+
+	mbhc = wcd9320_mbhc_init(comp, &cfg);
+	if (IS_ERR(mbhc)) {
+		dev_warn(wcd->dev, "no headset detection: %ld\n", PTR_ERR(mbhc));
+		return;
+	}
+
+	wcd->mbhc = mbhc;
+	wcd9320_irq_enable(wcd, WCD9320_IRQ_MBHC_JACK_SWITCH, true);
+	wcd9320_mbhc_start(mbhc);
+}
+
 static int wcd9320_codec_probe(struct snd_soc_component *comp)
 {
 	struct wcd9320 *wcd = dev_get_drvdata(comp->dev);
+	int i;
 
 	if (!comp->regmap)
 		snd_soc_component_init_regmap(comp, wcd->regmap);
 
 	wcd->component = comp;
 	wcd->clsh_state = WCD9320_CLSH_STATE_IDLE;
+	/* vendor taiko_codec_probe() */
+	for (i = 0; i < COMPANDER_MAX; i++) {
+		wcd->comp_enabled[i] = 0;
+		wcd->comp_fs[i] = COMPANDER_FS_48KHZ;
+	}
 
 	wcd9320_codec_init(comp);
+	wcd9320_mbhc_probe(comp);
 
 	return 0;
 }
@@ -3663,7 +4355,18 @@ static int wcd9320_codec_probe(struct snd_soc_component *comp)
 static void wcd9320_codec_remove(struct snd_soc_component *comp)
 {
 	struct wcd9320 *wcd = dev_get_drvdata(comp->dev);
+	struct wcd9320_mbhc *mbhc = wcd->mbhc;
 	int i;
+
+	/* quiesce the headset detection before the component goes away */
+	if (mbhc) {
+		wcd9320_irq_enable(wcd, WCD9320_IRQ_MBHC_JACK_SWITCH, false);
+		synchronize_irq(wcd->irq);
+		wcd9320_mbhc_stop(mbhc);
+		WRITE_ONCE(wcd->mbhc, NULL);
+		wcd->micb2_users = 0;
+		wcd->hs_mic_present = false;
+	}
 
 	for (i = 0; i < WCD9320_NUM_DECIMATORS; i++)
 		cancel_delayed_work_sync(&wcd->tx_hpf_work[i].dwork);
@@ -3922,6 +4625,8 @@ static int wcd9320_device_up(struct wcd9320 *wcd)
 	if (ret)
 		goto out;
 
+	wcd9320_irq_init(wcd);
+
 	/* vendor taiko_rx_chs[] */
 	for (i = 0; i < WCD9320_RX_MAX; i++) {
 		wcd->rx_chs[i].port = WCD9320_RX_START + i;
@@ -3992,6 +4697,13 @@ static void wcd9320_parse_micbias(struct wcd9320 *wcd)
 
 	*cfg = ef60_micbias;
 
+	/*
+	 * The vendor device tree has this one on the sound card node; the
+	 * mainline machine driver knows nothing about it, so it is read from
+	 * the codec node. It only has an effect with headset detection.
+	 */
+	wcd->micb2_hs_only = of_property_read_bool(np, "qcom,cdc-micbias2-headset-only");
+
 	if (of_property_read_u32(np, "qcom,cdc-micbias-ldoh-v", &cfg->ldoh_v))
 		return;
 
@@ -4022,6 +4734,9 @@ static int wcd9320_slim_probe(struct slim_device *slim)
 	wcd->slim = slim;
 	wcd->mclk_rate = WCD9320_MCLK_CLK_9P6MHZ;
 	mutex_init(&wcd->lock);
+	mutex_init(&wcd->clk_lock);
+	mutex_init(&wcd->irq_lock);
+	mutex_init(&wcd->micb_lock);
 	wcd9320_parse_micbias(wcd);
 
 	wcd->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
