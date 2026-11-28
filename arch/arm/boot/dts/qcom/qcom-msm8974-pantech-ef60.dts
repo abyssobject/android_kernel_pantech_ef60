@@ -49,6 +49,17 @@
 			no-map;
 		};
 
+		/*
+		 * Bootloader (LK) splash framebuffer. LK keeps scanning it out and the msm driver leaves
+		 * that alone until the first modeset, so the kernel must not hand these pages out before
+		 * then: otherwise early allocations show up as lines on the panel. Same range as the
+		 * vendor DT (qcom,mdss_fb_primary: qcom,memblock-reserve = <0x3200000 0x1e00000>).
+		 */
+		splash_region: framebuffer@3200000 {
+			reg = <0x03200000 0x01e00000>;
+			no-map;
+		};
+
 		/* pstore/ramoops for post-mortem kernel logs (no UART on retail units) */
 		ramoops@3e8e0000 {
 			compatible = "ramoops";
