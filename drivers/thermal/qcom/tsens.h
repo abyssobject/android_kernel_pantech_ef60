@@ -584,6 +584,10 @@ struct tsens_priv {
 
 	/* lock for upper/lower threshold interrupts */
 	spinlock_t			ul_lock;
+	/* pre-v2: directions masked by the irq thread, re-armed by rearm_work */
+	unsigned long			masked_up;
+	unsigned long			masked_low;
+	struct delayed_work		rearm_work;
 
 	struct regmap_field		*rf[MAX_REGFIELDS];
 	struct tsens_context		ctx;
