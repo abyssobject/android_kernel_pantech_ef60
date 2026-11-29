@@ -541,7 +541,15 @@ static u64 a3xx_gpu_busy(struct msm_gpu *gpu, unsigned long *out_sample_rate)
 {
 	u64 busy_cycles;
 
-	busy_cycles = gpu_read64(gpu, REG_A3XX_RBBM_PERFCTR_RBBM_1_LO);
+	/*
+	 * The GPU busy cycles are in power counter 1 (enabled through
+	 * RBBM_RBBM_CTL in hw_init, fed by RBBM_GPU_BUSY_MASKED), which is
+	 * what the vendor kgsl driver reads. RBBM perf counter 1 is never
+	 * given a countable, so it stays on 0 = "always on" and counts every
+	 * clock cycle: devfreq then sees a 100% load and never leaves the
+	 * highest frequency.
+	 */
+	busy_cycles = gpu_read64(gpu, REG_A3XX_RBBM_PERFCTR_PWR_1_LO);
 	*out_sample_rate = clk_get_rate(gpu->core_clk);
 
 	return busy_cycles;
