@@ -97,11 +97,19 @@
 };
 
 /*
- * Conservative bring-up: cap the GPU at the stock low level (200 MHz, SVS
- * corner on the vendor kernel) until GX voltage scaling exists in mainline.
+ * GPU levels: 200 and 320 MHz (stock levels 3 and 2 of msm8974-v2.2.dtsi).
+ *
+ * The vendor kernel does not scale VDD_GFX per GPU frequency: it holds a
+ * constant corner 3 (SVS SOC) vote on pm8841 S4 while the GX GDSC is on
+ * (kgsl only enables the regulator) and sends the gfx3d clock rate to the
+ * RPM (gfx3d_clk_src is an RPM clock on both kernels). ef60-gx-vote holds
+ * the same corner vote here. So the earlier "200 MHz until GX voltage
+ * scaling exists" cap had no counterpart on the vendor side; it left the
+ * notification shade GPU bound (14-22 ms of GPU time per frame at 200 MHz).
+ * The 389 and 450 MHz levels of the vendor table are not in the mainline
+ * SoC table and are left out.
  */
 &gpu_opp_table {
-	/delete-node/ opp-320000000;
 	/*
 	 * With the 27 MHz floor, devfreq kept the GPU there under UI load:
 	 * SystemUI frames took 450 ms (median) to 2.9 s, single jobs crossed
