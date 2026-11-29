@@ -218,6 +218,64 @@
 		};
 	};
 
+	/*
+	 * Venus (video codec) IOMMU. Downstream msm-iommu-v1.dtsi "venus_iommu"
+	 * @0xfdc84000, secure-id 0, halt enabled; non-secure context "venus_ns"
+	 * @0xfdc8c000 (stream ids 0-5, 7), context interrupt SPI 42. The vendor
+	 * driver needs the core clock for this SMMU ("qcom,needs-alt-core-clk"):
+	 * given as "tbu". Same per-instance model as the MDP instance above.
+	 */
+	venus_iommu: iommu@fdc84000 {
+		compatible = "qcom,msm8974-venus-iommu";
+		reg = <0xfdc84000 0x2600>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		#iommu-cells = <1>;
+		ranges = <0 0xfdc8c000 0x1000>;
+		clocks = <&mmcc VENUS0_AHB_CLK>, <&mmcc VENUS0_AXI_CLK>,
+			 <&mmcc VENUS0_VCODEC0_CLK>;
+		clock-names = "iface", "bus", "tbu";
+		power-domains = <&mmcc VENUS0_GDSC>;
+		qcom,iommu-secure-id = <0>;
+		/* enabled by qcom-msm8974-pantech-ef60-venus.dts until verified */
+		status = "disabled";
+
+		/* VENUS_NS */
+		iommu-ctx@0 {
+			compatible = "qcom,msm-iommu-v1-ns";
+			reg = <0x0 0x1000>;
+			interrupts = <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>;
+		};
+	};
+
+	/*
+	 * Venus video codec. Downstream msm8974.dtsi qcom,vidc@fdc00000: reg
+	 * 0xfdc00000 + 0xff000, interrupt SPI 44, clocks venus0_vcodec0 /
+	 * venus0_ahb / venus0_axi, gdsc_venus. Firmware is the phone's own
+	 * signed image, started through TZ (PAS). Same legacy HFI as MSM8916.
+	 */
+	venus: video-codec@fdc00000 {
+		compatible = "qcom,msm8974-venus";
+		reg = <0xfdc00000 0xff000>;
+		interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&mmcc VENUS0_VCODEC0_CLK>, <&mmcc VENUS0_AHB_CLK>,
+			 <&mmcc VENUS0_AXI_CLK>;
+		clock-names = "core", "iface", "bus";
+		power-domains = <&mmcc VENUS0_GDSC>;
+		iommus = <&venus_iommu 0>;
+		memory-region = <&venus_region>;
+		firmware-name = "venus.mdt";
+		status = "disabled";
+
+		video-decoder {
+			compatible = "venus-decoder";
+		};
+
+		video-encoder {
+			compatible = "venus-encoder";
+		};
+	};
+
 	/* BLSP1 QUP5 (downstream i2c@f9927000): MAX17058 fuel gauge */
 	blsp1_i2c5: i2c@f9927000 {
 		status = "okay";

@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ef60 experiment: Venus video codec. The release device tree (the -audio
+ * one) with the Venus SMMU instance and the codec enabled. RAM boot tests
+ * only until the SMMU bring-up and the firmware start are verified.
+ */
+#include "qcom-msm8974-pantech-ef60-audio.dts"
+
+&venus_iommu {
+	status = "okay";
+};
+
+&venus {
+	status = "okay";
+};

@@ -440,9 +440,25 @@ static int venus_probe(struct platform_device *pdev)
 
 	core->dev = dev;
 
-	core->base = devm_platform_ioremap_resource(pdev, 0);
-	if (IS_ERR(core->base))
-		return PTR_ERR(core->base);
+	if (of_device_is_compatible(dev->of_node, "qcom,msm8974-venus")) {
+		/*
+		 * On MSM8974 the Venus SMMU (0xfdc84000) sits inside the Venus
+		 * register block (0xfdc00000 + 0xff000, wrapper at 0xe0000) and
+		 * is claimed by the IOMMU driver: map without requesting the
+		 * region, the two drivers touch disjoint registers.
+		 */
+		struct resource *r = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+
+		if (!r)
+			return -EINVAL;
+		core->base = devm_ioremap(dev, r->start, resource_size(r));
+		if (!core->base)
+			return -ENOMEM;
+	} else {
+		core->base = devm_platform_ioremap_resource(pdev, 0);
+		if (IS_ERR(core->base))
+			return PTR_ERR(core->base);
+	}
 
 	core->video_path = devm_of_icc_get(dev, "video-mem");
 	if (IS_ERR(core->video_path))
@@ -747,6 +763,57 @@ static const struct venus_resources msm8916_res = {
 	.vmem_addr = 0,
 	.dma_mask = 0xddc00000 - 1,
 	.fwname = "qcom/venus-1.8/venus.mbn",
+	.dec_codec_blacklist = HFI_VIDEO_CODEC_HEVC | HFI_VIDEO_CODEC_SPARK,
+	.enc_codec_blacklist = HFI_VIDEO_CODEC_HEVC,
+	.dec_nodename = "video-decoder",
+	.enc_nodename = "video-encoder",
+};
+
+/*
+ * MSM8974 (v2): the same legacy HFI as MSM8916. Values from the vendor
+ * device tree (msm8974-v2.dtsi qcom,vidc@fdc00000: qcom,load-freq-tbl and
+ * qcom,reg-presets; msm8974-v2-iommu-domains.dtsi for the address ranges).
+ *
+ * The vendor table goes up to 465 MHz, but 266.67 MHz needs VDD_DIG NOMINAL
+ * and 465 MHz HIGH (clock-8974.c), and nothing votes for CX on behalf of
+ * this clock here. Only the 133.33 MHz row is used: one 1080p30 stream.
+ * OCMEM is optional in the vendor driver ("performance will be impacted")
+ * and is left out.
+ */
+static const struct freq_tbl msm8974_freq_table[] = {
+	{ 244800, 133330000 },	/* 1920x1088 @ 30 */
+};
+
+static const struct reg_val msm8974_reg_preset[] = {
+	{ 0x80004, 0x00000001 },
+	{ 0x80070, 0x00011fff },
+	{ 0x80074, 0x000000a4 },
+	{ 0x800a8, 0x00001fff },
+	{ 0x80124, 0x00000003 },
+	{ 0xe0020, 0x05555556 },
+	{ 0xe0024, 0x00000000 },
+};
+
+static const struct venus_resources msm8974_res = {
+	.freq_tbl = msm8974_freq_table,
+	.freq_tbl_size = ARRAY_SIZE(msm8974_freq_table),
+	.reg_tbl = msm8974_reg_preset,
+	.reg_tbl_size = ARRAY_SIZE(msm8974_reg_preset),
+	.clks = { "core", "iface", "bus", },
+	.clks_num = 3,
+	.max_load = 244800,
+	.hfi_version = HFI_VERSION_1XX,
+	.vmem_id = VIDC_RESOURCE_NONE,
+	.vmem_size = 0,
+	.vmem_addr = 0,
+	.dma_mask = 0xddc00000 - 1,
+	/* the vendor driver always tells TZ which ranges are content protected */
+	.cp_start = 0,
+	.cp_size = 0x5dc00000,
+	.cp_nonpixel_start = 0x1000000,
+	.cp_nonpixel_size = 0x24800000,
+	/* the image is signed per device: "firmware-name" in the DT */
+	.fwname = "venus.mdt",
 	.dec_codec_blacklist = HFI_VIDEO_CODEC_HEVC | HFI_VIDEO_CODEC_SPARK,
 	.enc_codec_blacklist = HFI_VIDEO_CODEC_HEVC,
 	.dec_nodename = "video-decoder",
@@ -1232,6 +1299,7 @@ static const struct venus_resources qcm2290_res = {
 
 static const struct of_device_id venus_dt_match[] = {
 	{ .compatible = "qcom,msm8916-venus", .data = &msm8916_res, },
+	{ .compatible = "qcom,msm8974-venus", .data = &msm8974_res, },
 	{ .compatible = "qcom,msm8939-venus", .data = &msm8939_res, },
 	{ .compatible = "qcom,msm8996-venus", .data = &msm8996_res, },
 	{ .compatible = "qcom,msm8998-venus", .data = &msm8998_res, },
