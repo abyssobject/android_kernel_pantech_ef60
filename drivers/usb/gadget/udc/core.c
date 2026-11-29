@@ -20,6 +20,7 @@
 #include <linux/workqueue.h>
 #include <linux/of.h>
 #include <linux/pm_wakeup.h>
+#include <linux/suspend.h>
 
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
@@ -1178,11 +1179,43 @@ static void ef60_usb_heal(struct work_struct *work)
 	schedule_delayed_work(&ef60_usb_heal_work, 30 * HZ);
 }
 
+/*
+ * ef60: coming back from system suspend with the gadget still "suspended" means the
+ * controller slept through whatever the host did meanwhile (2026-11-29: the PC woke from
+ * Modern Standby and reset the port while the phone was in suspend-to-idle; the phone kept
+ * its stale SUSPENDED state, the self-heal above leaves that state alone, and the phone never
+ * appeared on the bus again). Since the bus-suspend fix the wakeup source keeps the phone up
+ * whenever a cable is attached, so this should not happen any more; if it does, make the
+ * host enumerate the phone again instead of waiting for a cable replug.
+ */
+static void ef60_usb_resume_reconnect(struct work_struct *work)
+{
+	struct usb_gadget *g = READ_ONCE(ef60_gadget);
+
+	if (g && g->state == USB_STATE_SUSPENDED) {
+		dev_warn(&g->dev, "ef60: still bus-suspended after system resume, reconnecting\n");
+		usb_gadget_disconnect(g);
+		msleep(500);
+		usb_gadget_connect(g);
+	}
+}
+static DECLARE_DELAYED_WORK(ef60_usb_resume_work, ef60_usb_resume_reconnect);
+
+static int ef60_usb_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	/* give a host that is merely resuming the bus a moment to do so first */
+	if (action == PM_POST_SUSPEND)
+		schedule_delayed_work(&ef60_usb_resume_work, 3 * HZ);
+	return NOTIFY_DONE;
+}
+static struct notifier_block ef60_usb_pm_nb = { .notifier_call = ef60_usb_pm_notify };
+
 static int __init ef60_usb_ws_init(void)
 {
 	if (of_machine_is_compatible("pantech,ef60")) {
 		ef60_usb_ws = wakeup_source_register(NULL, "ef60-usb-gadget");
 		schedule_delayed_work(&ef60_usb_heal_work, 60 * HZ);
+		register_pm_notifier(&ef60_usb_pm_nb);
 	}
 	return 0;
 }
