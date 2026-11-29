@@ -12,6 +12,7 @@
 #include <linux/err.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/i2c.h>
@@ -19,6 +20,9 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
+#include <linux/string.h>
+#include <linux/sysfs.h>
+#include <linux/workqueue.h>
 
 #include <dt-bindings/power/summit,smb347-charger.h>
 
@@ -225,6 +229,15 @@ struct smb347_charger {
 	bool			use_usb_otg;
 	unsigned int		enable_control;
 	unsigned int		inok_polarity;
+
+	/* ef60_charge_mode (see smb347_ef60_apply_mode) */
+	struct mutex		ef60_lock;
+	int			ef60_mode;
+	bool			ef60_inhibit;
+	bool			ef60_saved;
+	unsigned int		ef60_boot_charge_current;
+	unsigned int		ef60_boot_current_limit;
+	struct delayed_work	ef60_poll;
 };
 
 enum smb_charger_chipid {
@@ -379,6 +392,10 @@ static int smb347_charging_set(struct smb347_charger *smb, bool enable)
 		return 0;
 	}
 
+	/* battery too cold / too hot (ef60_charge_mode "off"): stay disabled */
+	if (enable && smb->ef60_inhibit)
+		enable = false;
+
 	return regmap_update_bits(smb->regmap, CMD_A, CMD_A_CHG_ENABLED,
 				  enable ? CMD_A_CHG_ENABLED : 0);
 }
@@ -393,9 +410,14 @@ static inline int smb347_charging_disable(struct smb347_charger *smb)
 	return smb347_charging_set(smb, false);
 }
 
+static void smb347_ef60_power_removed(struct smb347_charger *smb);
+
 static int smb347_start_stop_charging(struct smb347_charger *smb)
 {
 	int ret;
+
+	if (!smb347_is_ps_online(smb))
+		smb347_ef60_power_removed(smb);
 
 	/*
 	 * Depending on whether valid power source is connected or not, we
@@ -414,6 +436,207 @@ static int smb347_start_stop_charging(struct smb347_charger *smb)
 
 	return ret;
 }
+
+
+/*
+ * Pantech EF60 charging states.
+ *
+ * The vendor kernel does not use the SMB347 as a self-contained charger: its
+ * charger policy (qpnp-charger.c) picks one of a few states from the kind of
+ * power source and the battery temperature and smb347_charger_pantech.c
+ * writes fixed register values for it. The same states are offered here by
+ * name through the "ef60_charge_mode" attribute, with exactly those values
+ * (EF60S/61K/62L variant of the vendor file); the policy is in userspace.
+ *
+ *   usb500      USB port, 500 mA       CMD_B = 0x02 (reg 0x08 stays 0x18)
+ *   usb100      USB port, 100 mA       CMD_B = 0x00
+ *   pause       between two AC states  charging off, CMD_B = 0x02
+ *   ac-normal   wall charger           0x01 = 0x16, 0x00 = 0xb9, CMD_B = 0x01
+ *   ac-limited  cool / warm battery    0x01 = 0x16, 0x00 = 0x39, CMD_B = 0x01
+ *   ac-tsens    SoC above 53 degC      0x00 = 0x3a, CMD_B = 0x01
+ *   off         cold / hot battery     charging off, CMD_B = 0x00
+ *
+ * The vendor value of CMD_A is 0x83 (charging on) or 0x81 (off); here only
+ * CMD_A_CHG_ENABLED is changed, bit 0 and the write-enable bit are left as
+ * the rest of this driver manages them.
+ *
+ * usb500/usb100 also put back the two configuration registers as they were
+ * at probe, and the driver falls back to usb500 by itself as soon as the
+ * power source goes away: the high-current input mode must never be left
+ * on for the next thing that gets plugged in, whatever userspace does.
+ */
+enum {
+	EF60_USB500,
+	EF60_USB100,
+	EF60_PAUSE,
+	EF60_AC_NORMAL,
+	EF60_AC_LIMITED,
+	EF60_AC_TSENS,
+	EF60_OFF,
+};
+
+static const char * const smb347_ef60_modes[] = {
+	[EF60_USB500]		= "usb500",
+	[EF60_USB100]		= "usb100",
+	[EF60_PAUSE]		= "pause",
+	[EF60_AC_NORMAL]	= "ac-normal",
+	[EF60_AC_LIMITED]	= "ac-limited",
+	[EF60_AC_TSENS]		= "ac-tsens",
+	[EF60_OFF]		= "off",
+};
+
+#define EF60_CMD_B_USB100	0x00
+#define EF60_CMD_B_HC		0x01
+#define EF60_CMD_B_USB500	0x02
+#define EF60_USBIN_1800MA	0x16
+#define EF60_FAST_2000MA	0xb9
+#define EF60_FAST_900MA		0x39
+#define EF60_FAST_900MA_TSENS	0x3a
+
+/* called with ef60_lock held */
+static int smb347_ef60_apply_mode(struct smb347_charger *smb, int mode)
+{
+	unsigned int cmd_a;
+	bool was_writable;
+	int ret;
+
+	ret = regmap_read(smb->regmap, CMD_A, &cmd_a);
+	if (ret)
+		return ret;
+	was_writable = cmd_a & CMD_A_ALLOW_WRITE;
+	if (!was_writable) {
+		ret = regmap_update_bits(smb->regmap, CMD_A, CMD_A_ALLOW_WRITE,
+					 CMD_A_ALLOW_WRITE);
+		if (ret)
+			return ret;
+	}
+
+	switch (mode) {
+	case EF60_USB500:
+	case EF60_USB100:
+		smb->ef60_inhibit = false;
+		if (smb->ef60_saved) {
+			ret = regmap_write(smb->regmap, CFG_CURRENT_LIMIT,
+					   smb->ef60_boot_current_limit);
+			if (!ret)
+				ret = regmap_write(smb->regmap, CFG_CHARGE_CURRENT,
+						   smb->ef60_boot_charge_current);
+		}
+		if (!ret && smb347_is_ps_online(smb))
+			ret = smb347_charging_set(smb, true);
+		if (!ret)
+			ret = regmap_write(smb->regmap, CMD_B,
+					   mode == EF60_USB100 ? EF60_CMD_B_USB100 :
+								 EF60_CMD_B_USB500);
+		break;
+	case EF60_PAUSE:
+		ret = regmap_update_bits(smb->regmap, CMD_A, CMD_A_CHG_ENABLED, 0);
+		if (!ret)
+			ret = regmap_write(smb->regmap, CMD_B, EF60_CMD_B_USB500);
+		break;
+	case EF60_AC_NORMAL:
+	case EF60_AC_LIMITED:
+		smb->ef60_inhibit = false;
+		ret = regmap_write(smb->regmap, CFG_CURRENT_LIMIT, EF60_USBIN_1800MA);
+		if (!ret)
+			ret = regmap_write(smb->regmap, CFG_CHARGE_CURRENT,
+					   mode == EF60_AC_NORMAL ? EF60_FAST_2000MA :
+								    EF60_FAST_900MA);
+		if (!ret)
+			ret = smb347_charging_set(smb, true);
+		if (!ret)
+			ret = regmap_write(smb->regmap, CMD_B, EF60_CMD_B_HC);
+		break;
+	case EF60_AC_TSENS:
+		smb->ef60_inhibit = false;
+		ret = regmap_write(smb->regmap, CFG_CHARGE_CURRENT,
+				   EF60_FAST_900MA_TSENS);
+		if (!ret)
+			ret = smb347_charging_set(smb, true);
+		if (!ret)
+			ret = regmap_write(smb->regmap, CMD_B, EF60_CMD_B_HC);
+		break;
+	case EF60_OFF:
+		smb->ef60_inhibit = true;
+		ret = regmap_update_bits(smb->regmap, CMD_A, CMD_A_CHG_ENABLED, 0);
+		if (!ret)
+			ret = regmap_write(smb->regmap, CMD_B, EF60_CMD_B_USB100);
+		break;
+	default:
+		ret = -EINVAL;
+	}
+
+	if (!was_writable)
+		regmap_update_bits(smb->regmap, CMD_A, CMD_A_ALLOW_WRITE, 0);
+	if (!ret)
+		smb->ef60_mode = mode;
+
+	return ret;
+}
+
+/* the power source is gone: never keep a high-current state for the next one */
+static void smb347_ef60_power_removed(struct smb347_charger *smb)
+{
+	if (!smb->ef60_saved)
+		return;
+
+	mutex_lock(&smb->ef60_lock);
+	if (smb->ef60_mode != EF60_USB500 || smb->ef60_inhibit) {
+		if (smb347_ef60_apply_mode(smb, EF60_USB500))
+			dev_err(smb->dev, "failed to return to the usb500 state\n");
+		else
+			dev_info(smb->dev, "power removed: back to usb500\n");
+	}
+	mutex_unlock(&smb->ef60_lock);
+}
+
+static ssize_t ef60_charge_mode_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct smb347_charger *smb = dev_get_drvdata(dev);
+	unsigned int cfg0 = 0, cfg1 = 0, cmd_a = 0, cmd_b = 0;
+
+	regmap_read(smb->regmap, CFG_CHARGE_CURRENT, &cfg0);
+	regmap_read(smb->regmap, CFG_CURRENT_LIMIT, &cfg1);
+	regmap_read(smb->regmap, CMD_A, &cmd_a);
+	regmap_read(smb->regmap, CMD_B, &cmd_b);
+
+	return sysfs_emit(buf, "%s 00=%02x 01=%02x 30=%02x 31=%02x\n",
+			  smb347_ef60_modes[smb->ef60_mode], cfg0, cfg1, cmd_a, cmd_b);
+}
+
+static ssize_t ef60_charge_mode_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct smb347_charger *smb = dev_get_drvdata(dev);
+	int mode, ret;
+
+	mode = sysfs_match_string(smb347_ef60_modes, buf);
+	if (mode < 0)
+		return mode;
+	if (!smb->ef60_saved)
+		return -ENODEV;
+	/* the AC states need a power source; without one the state is usb500 */
+	if (mode >= EF60_PAUSE && !smb347_is_ps_online(smb))
+		return -ENODEV;
+
+	mutex_lock(&smb->ef60_lock);
+	ret = smb347_ef60_apply_mode(smb, mode);
+	mutex_unlock(&smb->ef60_lock);
+	if (ret)
+		return ret;
+	dev_info(smb->dev, "charge mode %s\n", smb347_ef60_modes[mode]);
+
+	return count;
+}
+static DEVICE_ATTR_RW(ef60_charge_mode);
+
+static struct attribute *smb347_ef60_attrs[] = {
+	&dev_attr_ef60_charge_mode.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(smb347_ef60);
 
 static int smb347_set_charge_current(struct smb347_charger *smb)
 {
@@ -1528,6 +1751,30 @@ static const struct regulator_desc smb347_usb_vbus_regulator_desc = {
 	.n_voltages	= 1,
 };
 
+/*
+ * No interrupt line: nothing tells the driver that the power source was
+ * removed or attached, usb_online/mains_online would stay as read at probe
+ * (Android kept showing "charging" and the high-current fallback above would
+ * never run). Look every two seconds; freezable, so not during suspend.
+ */
+#define SMB347_POLL_JIFFIES	(2 * HZ)
+
+static void smb347_ef60_poll_work(struct work_struct *work)
+{
+	struct smb347_charger *smb = container_of(to_delayed_work(work),
+						  struct smb347_charger, ef60_poll);
+
+	if (smb347_update_ps_status(smb) > 0) {
+		smb347_start_stop_charging(smb);
+		if (smb->use_mains)
+			power_supply_changed(smb->mains);
+		if (smb->use_usb)
+			power_supply_changed(smb->usb);
+	}
+	queue_delayed_work(system_freezable_power_efficient_wq, &smb->ef60_poll,
+			   SMB347_POLL_JIFFIES);
+}
+
 static int smb347_probe(struct i2c_client *client)
 {
 	const struct i2c_device_id *id = i2c_client_get_device_id(client);
@@ -1542,6 +1789,8 @@ static int smb347_probe(struct i2c_client *client)
 		return -ENOMEM;
 	smb->dev = &client->dev;
 	smb->id = id->driver_data;
+	mutex_init(&smb->ef60_lock);
+	INIT_DELAYED_WORK(&smb->ef60_poll, smb347_ef60_poll_work);
 	i2c_set_clientdata(client, smb);
 
 	smb347_dt_parse_dev_info(smb);
@@ -1576,6 +1825,13 @@ static int smb347_probe(struct i2c_client *client)
 	if (ret < 0)
 		return ret;
 
+	/* the configuration the chip runs with on USB (ef60_charge_mode usb500) */
+	if (!regmap_read(smb->regmap, CFG_CHARGE_CURRENT,
+			 &smb->ef60_boot_charge_current) &&
+	    !regmap_read(smb->regmap, CFG_CURRENT_LIMIT,
+			 &smb->ef60_boot_current_limit))
+		smb->ef60_saved = true;
+
 	ret = smb347_irq_init(smb, client);
 	if (ret)
 		return ret;
@@ -1592,6 +1848,10 @@ static int smb347_probe(struct i2c_client *client)
 		return PTR_ERR(smb->usb_rdev);
 	}
 
+	if (smb->irq_unsupported)
+		queue_delayed_work(system_freezable_power_efficient_wq,
+				   &smb->ef60_poll, SMB347_POLL_JIFFIES);
+
 	return 0;
 }
 
@@ -1599,6 +1859,7 @@ static void smb347_remove(struct i2c_client *client)
 {
 	struct smb347_charger *smb = i2c_get_clientdata(client);
 
+	cancel_delayed_work_sync(&smb->ef60_poll);
 	smb347_usb_vbus_regulator_disable(smb->usb_rdev);
 	smb347_irq_disable(smb);
 }
@@ -1628,6 +1889,7 @@ static struct i2c_driver smb347_driver = {
 	.driver = {
 		.name = "smb347",
 		.of_match_table = smb3xx_of_match,
+		.dev_groups = smb347_ef60_groups,
 	},
 	.probe = smb347_probe,
 	.remove = smb347_remove,
