@@ -1194,8 +1194,18 @@ void usb_gadget_set_state(struct usb_gadget *gadget,
 	unsigned long flags;
 
 	if (ef60_usb_ws) {
-		/* awake whenever the cable is attached and the bus is not suspended */
-		if (state != USB_STATE_NOTATTACHED && state != USB_STATE_SUSPENDED)
+		/*
+		 * Awake whenever the cable is attached - also while the bus is
+		 * suspended. Releasing on bus suspend let the phone enter
+		 * suspend-to-idle when the host went to sleep (a PC in Modern
+		 * Standby, 2026-11-29 23:39); the controller then dropped off the
+		 * bus and did not come back when the host woke up, so the phone
+		 * stayed unreachable over USB until someone pressed its power key.
+		 * With the controller kept running, the host's resume signalling
+		 * is handled like any other bus event. Suspend is allowed again
+		 * once the cable is gone (VBUS removal -> NOTATTACHED).
+		 */
+		if (state != USB_STATE_NOTATTACHED)
 			__pm_stay_awake(ef60_usb_ws);
 		else
 			__pm_relax(ef60_usb_ws);
