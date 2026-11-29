@@ -23,6 +23,9 @@
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/v4l2-ioctl.h>
+#if IS_ENABLED(CONFIG_ARM_DMA_USE_IOMMU)
+#include <asm/dma-iommu.h>
+#endif
 
 #include "core.h"
 #include "firmware.h"
@@ -377,10 +380,44 @@ static int venus_add_dynamic_nodes(struct venus_core *core)
 static void venus_remove_dynamic_nodes(struct venus_core *core) {}
 #endif
 
+/*
+ * MSM8974 (32-bit ARM): there is no iommu-dma here (CONFIG_IOMMU_DMA is arm64/x86 only), so
+ * dma_iova_try_alloc() always fails and venus_reserve_iova_region() returned -ENOMEM. Instead give
+ * the device its own ARM IOMMU mapping that starts above the content-protected range told to TZ
+ * (cp_size = start of the stock "venus_ns" pool, 0x5dc00000) and ends at the stock DMA limit
+ * (0xddc00000), so normal buffers can never land in the protected IOVAs.
+ */
+static int venus_msm8974_dma_init(struct venus_core *core)
+{
+#if IS_ENABLED(CONFIG_ARM_DMA_USE_IOMMU)
+	struct device *dev = core->dev;
+	const u64 base = core->res->cp_size;
+	const u64 size = (u64)core->res->dma_mask + 1 - base;
+	struct dma_iommu_mapping *mapping;
+	int ret;
+
+	if (dev->archdata.mapping)
+		arm_iommu_detach_device(dev);
+	mapping = arm_iommu_create_mapping(dev, base, size);
+	if (IS_ERR(mapping))
+		return PTR_ERR(mapping);
+	ret = arm_iommu_attach_device(dev, mapping);
+	/* on success the device holds its own reference */
+	arm_iommu_release_mapping(mapping);
+	if (ret)
+		return ret;
+	dev_info(dev, "DMA window %#llx-%#llx (above the content-protected range)\n",
+		 base, base + size - 1);
+#endif
+	return 0;
+}
+
 static void venus_unreserve_iova_region(struct device *dev, struct dma_iova_state *state)
 {
 	unsigned int i;
 
+	if (!state)
+		return;
 	for (i = 0; dma_iova_size(&state[i]); i++)
 		dma_iova_free(dev, &state[i]);
 }
@@ -488,8 +525,14 @@ static int venus_probe(struct platform_device *pdev)
 			return ret;
 	}
 
-	ret = venus_reserve_iova_region(dev, &core->iova_state, VENUS_NP_RESERVE_IOVA_START,
-					VENUS_NP_RESERVE_IOVA_SIZE);
+	if (of_device_is_compatible(dev->of_node, "qcom,msm8974-venus"))
+		ret = venus_msm8974_dma_init(core);
+	else
+		ret = venus_reserve_iova_region(dev, &core->iova_state,
+						VENUS_NP_RESERVE_IOVA_START,
+						VENUS_NP_RESERVE_IOVA_SIZE);
+	if (ret)
+		dev_err(dev, "DMA address setup failed: %d\n", ret);
 	if (ret)
 		goto err_core_put;
 
