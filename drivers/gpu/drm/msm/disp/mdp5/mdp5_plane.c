@@ -158,6 +158,22 @@ static void mdp5_plane_cleanup_fb(struct drm_plane *plane,
 	msm_framebuffer_cleanup(fb, needed_dirtyfb);
 }
 
+/*
+ * blkcfg holds the number of SMP blocks of up to three clients of a pipe, one
+ * byte each. True when every client of the pipe already owns at least as many
+ * blocks as @need asks for.
+ */
+static bool mdp5_blkcfg_covers(u32 have, u32 need)
+{
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		if (((have >> (8 * i)) & 0xff) < ((need >> (8 * i)) & 0xff))
+			return false;
+	}
+	return true;
+}
+
 static int mdp5_plane_atomic_check_with_state(struct drm_crtc_state *crtc_state,
 					      struct drm_plane_state *state)
 {
@@ -285,10 +301,32 @@ static int mdp5_plane_atomic_check_with_state(struct drm_crtc_state *crtc_state,
 			const struct msm_format *format =
 				msm_framebuffer_format(state->fb);
 
-			blkcfg = mdp5_smp_calculate(mdp5_kms->smp, format,
-					state->src_w >> 16, false);
+			u32 width = state->src_w >> 16;
 
-			if (mdp5_state->hwpipe && (mdp5_state->hwpipe->blkcfg != blkcfg))
+			/*
+			 * A pipe was given up for another one whenever the
+			 * needed SMP configuration differed in any way, i.e.
+			 * on every change of the source width or the format of
+			 * a plane. With a composer that maps changing layers to
+			 * the planes this happened several times per second
+			 * during UI transitions (traced on MSM8974: 14 real
+			 * pipe releases in 5 s), and each one reshuffles SMP
+			 * blocks, which are not double buffered, under the
+			 * running display.
+			 *
+			 * Size the FIFO for at least the width of the mode, so
+			 * that narrower sources do not need less, and keep the
+			 * pipe as long as what it owns covers the new need.
+			 */
+			if (crtc_state->mode.hdisplay > width)
+				width = min_t(u32, crtc_state->mode.hdisplay,
+					      config->hw->lm.max_width);
+
+			blkcfg = mdp5_smp_calculate(mdp5_kms->smp, format,
+					width, false);
+
+			if (mdp5_state->hwpipe &&
+			    !mdp5_blkcfg_covers(mdp5_state->hwpipe->blkcfg, blkcfg))
 				new_hwpipe = true;
 		}
 
