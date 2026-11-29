@@ -12,6 +12,7 @@
 #include <dt-bindings/soc/qcom,apr.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/sound/qcom,q6voice.h>
 #include <dt-bindings/clock/qcom,rpmcc.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 
@@ -174,6 +175,31 @@
 					#sound-dai-cells = <0>;
 				};
 			};
+
+			/*
+			 * Voice (CVD) services on the ADSP, as the vendor q6voice
+			 * driver registers them ("ADSP" MVM/CVS/CVP). The modem owns
+			 * the "default modem voice" session; we attach a vocproc to it.
+			 */
+			service@9 {
+				compatible = "qcom,q6mvm";
+				reg = <APR_SVC_ADSP_MVM>;
+
+				q6voicedai: dais {
+					compatible = "qcom,q6voice-dais";
+					#sound-dai-cells = <1>;
+				};
+			};
+
+			service@a {
+				compatible = "qcom,q6cvs";
+				reg = <APR_SVC_ADSP_CVS>;
+			};
+
+			service@b {
+				compatible = "qcom,q6cvp";
+				reg = <APR_SVC_ADSP_CVP>;
+			};
 		};
 	};
 };
@@ -279,6 +305,20 @@
 
 			codec {
 				sound-dai = <&wcd9320 1>;
+			};
+		};
+
+		/*
+		 * Voice call front end (kept last so the PCM numbers of the links
+		 * above do not move: this one is PCM device 4). The HAL opens it
+		 * for playback and capture while a call is up; the DSP moves the
+		 * audio, no samples go through the PCM.
+		 */
+		cs-voice-dai-link {
+			link-name = "CS-Voice";
+
+			cpu {
+				sound-dai = <&q6voicedai CS_VOICE>;
 			};
 		};
 	};
