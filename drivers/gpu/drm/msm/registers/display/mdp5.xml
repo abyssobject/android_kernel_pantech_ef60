@@ -432,6 +432,8 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
 		<reg32 offset="0x21c" name="SCALE_CR_PHASE_STEP_Y"/>
 		<reg32 offset="0x220" name="SCALE_INIT_PHASE_X"/>
 		<reg32 offset="0x224" name="SCALE_INIT_PHASE_Y"/>
+		<reg32 offset="0x228" name="SCALE_CR_INIT_PHASE_X"/>
+		<reg32 offset="0x22c" name="SCALE_CR_INIT_PHASE_Y"/>
 	</array>
 
 	<array doffsets="mdp5_cfg->lm.base[0],mdp5_cfg->lm.base[1],mdp5_cfg->lm.base[2],mdp5_cfg->lm.base[3],mdp5_cfg->lm.base[4],mdp5_cfg->lm.base[5]" name="LM" length="6" stride="0x400">
