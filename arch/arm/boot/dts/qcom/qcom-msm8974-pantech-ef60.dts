@@ -585,12 +585,19 @@
 	mx-supply = <&pm8841_s1>;
 	pll-supply = <&pm8941_l12>;
 	/*
-	 * Disabled until a combined mba.mbn exists: the stock modem partition
-	 * only has split mba.mdt/b00, every start crash-loops in rproc recovery
-	 * (~70% CPU, firmware reloads) and something still triggers a start even
-	 * when init skips it. ADSP and WCNSS are unaffected.
+	 * The stock modem partition has the boot authenticator as a split
+	 * image (mba.mdt + mba.b00), not as the mba.mbn the driver asks for by
+	 * default; the earlier starts crash-looped on that missing file. The
+	 * driver copies a non-ELF MBA file to the MBA region as it is, which is
+	 * exactly what mba.b00 is (the single segment, load address
+	 * 0x0d100000 = mba_region). modem.mdt + modem.bNN load at
+	 * 0x08400000..0x0d100000, inside mpss_region.
+	 *
+	 * The processor is not started by the kernel (no auto boot); userspace
+	 * starts it (rmtfs -s) once the EFS server is there.
 	 */
-	status = "disabled";
+	firmware-name = "mba.b00", "modem.mdt";
+	status = "okay";
 };
 
 &rpm_requests {
