@@ -875,11 +875,19 @@ void vfe_isr_reset_ack(struct vfe_device *vfe)
  */
 void vfe_pm_domain_off(struct vfe_device *vfe)
 {
-	if (!vfe->genpd)
+	if (!vfe->genpd || !vfe->genpd_link)
 		return;
 
+	/*
+	 * The link is shared by everyone who switched this domain on (the
+	 * VFE itself and the ISPIF reset on SoCs where both use the VFE
+	 * domain): device_link_add() returns the same reference counted link.
+	 * Forget the pointer only with the last user - on MSM8974 the ISPIF
+	 * reset used to clear it and the VFE power-off then dereferenced NULL.
+	 */
 	device_link_del(vfe->genpd_link);
-	vfe->genpd_link = NULL;
+	if (atomic_dec_and_test(&vfe->genpd_link_users))
+		vfe->genpd_link = NULL;
 }
 
 /*
@@ -889,16 +897,20 @@ void vfe_pm_domain_off(struct vfe_device *vfe)
 int vfe_pm_domain_on(struct vfe_device *vfe)
 {
 	struct camss *camss = vfe->camss;
+	struct device_link *link;
 
 	if (!vfe->genpd)
 		return 0;
 
-	vfe->genpd_link = device_link_add(camss->dev, vfe->genpd,
-					  DL_FLAG_STATELESS |
-					  DL_FLAG_PM_RUNTIME |
-					  DL_FLAG_RPM_ACTIVE);
-	if (!vfe->genpd_link)
+	link = device_link_add(camss->dev, vfe->genpd,
+			       DL_FLAG_STATELESS |
+			       DL_FLAG_PM_RUNTIME |
+			       DL_FLAG_RPM_ACTIVE);
+	if (!link)
 		return -EINVAL;
+
+	vfe->genpd_link = link;
+	atomic_inc(&vfe->genpd_link_users);
 
 	return 0;
 }

@@ -164,11 +164,15 @@ static const struct camss_subdev_resources vfe_res_8x16[] = {
  * is registered for now: the second VFE shares the VBIF region with the first
  * one and needs its own write master buffer sizes.
  *
- * Clock rates: only those of the lowest voltage corner of the vendor clock
- * tables (CSI and PHY timer 100 MHz, VFE up to 133.33 MHz). Nothing in this
- * driver votes for the CX rail, and a multimedia clock above its low corner
- * without that vote has hard-hung this SoC before (Venus at 266.67 MHz).
- * Add the higher rates together with a power domain performance vote.
+ * Clock rates and the CX rail: the vendor clock tables allow CSI and PHY
+ * timer 100 MHz and VFE 133.33 MHz at the LOW corner of VDD_DIG (CX), 200 MHz
+ * and 266.67 MHz at NOMINAL. A multimedia clock above its corner has hard-hung
+ * this SoC before (Venus at 266.67 MHz without a vote). The device tree gives
+ * the camera subsystem two power domains: "vfe0" (the VFE GDSC) and "cx"
+ * (rpmpd VDDCX with required-opps = nominal). The "cx" domain is attached as
+ * the block-wide domain (pd_name below) and linked to the device for runtime
+ * PM, so CX is held at NOMINAL exactly while the camera subsystem is powered.
+ * The tables stop at the NOMINAL rates.
  */
 #define CSIPHY_RES_8X74(n)						\
 	{								\
@@ -177,7 +181,7 @@ static const struct camss_subdev_resources vfe_res_8x16[] = {
 			   "csiphy" #n "_timer" },			\
 		.clock_rate = { { 0 },					\
 				{ 0 },					\
-				{ 100000000 } },			\
+				{ 100000000, 200000000 } },		\
 		.reg = { "csiphy" #n, "csiphy" #n "_clk_mux" },	\
 		.interrupt = { "csiphy" #n },				\
 		.csiphy = {						\
@@ -204,7 +208,7 @@ static const struct camss_subdev_resources csiphy_res_8x74[] = {
 		.clock_rate = { { 0 },					\
 				{ 0 },					\
 				{ 0 },					\
-				{ 100000000 },				\
+				{ 100000000, 200000000 },		\
 				{ 0 },					\
 				{ 0 },					\
 				{ 0 } },				\
@@ -244,7 +248,8 @@ static const struct camss_subdev_resources vfe_res_8x74[] = {
 			   "vfe_ahb", "vfe_axi" },
 		.clock_rate = { { 0 },
 				{ 37500000, 50000000, 60000000, 80000000,
-				  100000000, 109090000, 133330000 },
+				  100000000, 109090000, 133330000, 200000000,
+				  228570000, 266670000 },
 				{ 0 },
 				{ 0 },
 				{ 0 } },
@@ -252,6 +257,8 @@ static const struct camss_subdev_resources vfe_res_8x74[] = {
 		.interrupt = { "vfe0" },
 		.vfe = {
 			.line_num = 3,
+			.has_pd = true,
+			.pd_name = "vfe0",
 			.has_vbif = true,
 			.vbif_name = "vfe_vbif",
 			.hw_ops = &vfe_ops_4_1,
@@ -5361,6 +5368,15 @@ static int camss_configure_pd(struct camss *camss)
 	}
 
 	/*
+	 * MSM8974: the clock tables go up to the NOMINAL corner of CX, which
+	 * must be voted through the "cx" power domain (see the resources).
+	 */
+	if (res->version == CAMSS_8x74 && camss->genpd_num < 2) {
+		dev_err(dev, "the \"vfe0\" and \"cx\" power domains are required\n");
+		return -EINVAL;
+	}
+
+	/*
 	 * If a platform device has just one power domain, then it is attached
 	 * at platform_probe() level, thus there shall be no need and even no
 	 * option to attach it again, this is the case for CAMSS on MSM8916.
@@ -5625,6 +5641,7 @@ static void camss_remove(struct platform_device *pdev)
 
 static const struct camss_resources msm8974_resources = {
 	.version = CAMSS_8x74,
+	.pd_name = "cx",
 	.csiphy_res = csiphy_res_8x74,
 	.csid_res = csid_res_8x74,
 	.ispif_res = &ispif_res_8x74,

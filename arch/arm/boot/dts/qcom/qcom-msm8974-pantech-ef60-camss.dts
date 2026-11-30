@@ -39,7 +39,15 @@
 		interrupt-names = "csiphy0", "csiphy1", "csiphy2",
 				  "csid0", "csid1", "csid2", "csid3",
 				  "ispif", "vfe0", "vfe1";
-		power-domains = <&mmcc CAMSS_VFE_GDSC>;
+		/*
+		 * "cx": the vendor clock driver votes the VDD_DIG (CX) corner
+		 * for the camera clock rates in use; CSI 200 MHz and VFE
+		 * 266.67 MHz need NOMINAL. Held while the block is powered.
+		 */
+		power-domains = <&mmcc CAMSS_VFE_GDSC>,
+				<&rpmpd MSM8974_VDDCX>;
+		power-domain-names = "vfe0", "cx";
+		required-opps = <0>, <&rpmpd_opp_nom>;
 		clocks = <&mmcc CAMSS_TOP_AHB_CLK>,
 			 <&mmcc CAMSS_ISPIF_AHB_CLK>,
 			 <&mmcc CAMSS_PHY0_CSI0PHYTIMER_CLK>,
