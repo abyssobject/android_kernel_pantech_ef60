@@ -326,6 +326,7 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	struct v4l2_format format;
 	u32 pixfmt_out = 0, pixfmt_cap = 0;
 	struct vb2_queue *q;
+	bool keep_crop = false;
 
 	q = v4l2_m2m_get_vq(inst->m2m_ctx, f->type);
 
@@ -370,12 +371,25 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	format.fmt.pix_mp.height = orig_pixmp.height;
 	vdec_try_fmt_common(inst, &format);
 
+	/*
+	 * A client that sets the CAPTURE format again after a source change
+	 * (same coded size, as returned by G_FMT) must not lose the visible
+	 * rectangle the firmware reported with the event.
+	 */
+	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+	    inst->codec_state != VENUS_DEC_STATE_DEINIT &&
+	    inst->width == format.fmt.pix_mp.width &&
+	    inst->height == format.fmt.pix_mp.height)
+		keep_crop = true;
+
 	inst->width = format.fmt.pix_mp.width;
 	inst->height = format.fmt.pix_mp.height;
-	inst->crop.top = 0;
-	inst->crop.left = 0;
-	inst->crop.width = inst->width;
-	inst->crop.height = inst->height;
+	if (!keep_crop) {
+		inst->crop.top = 0;
+		inst->crop.left = 0;
+		inst->crop.width = inst->width;
+		inst->crop.height = inst->height;
+	}
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
 		inst->fmt_out = fmt;
