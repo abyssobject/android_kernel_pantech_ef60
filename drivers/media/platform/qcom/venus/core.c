@@ -583,11 +583,14 @@ static int venus_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_venus_shutdown;
 
+	dev_info(dev, "ef60: hfi_core_resume next\n");
 	ret = hfi_core_resume(core, true);
+	dev_info(dev, "ef60: hfi_core_resume returned %d, hfi_core_init next\n", ret);
 	if (ret)
 		goto err_venus_shutdown;
 
 	ret = hfi_core_init(core);
+	dev_info(dev, "ef60: hfi_core_init returned %d\n", ret);
 	if (ret)
 		goto err_venus_shutdown;
 
@@ -842,8 +845,14 @@ static const struct venus_resources msm8974_res = {
 	.freq_tbl_size = ARRAY_SIZE(msm8974_freq_table),
 	.reg_tbl = msm8974_reg_preset,
 	.reg_tbl_size = ARRAY_SIZE(msm8974_reg_preset),
-	.clks = { "core", "iface", "bus", },
-	.clks_num = 3,
+	/*
+	 * "mbus" = venus0_ocmemnoc_clk: the vendor pil-venus and vidc drivers both
+	 * enable it ("mem_clk") together with core/iface/bus before the TZ
+	 * authentication and for as long as the core runs (clock-8974.c lookups
+	 * for fdce0000.qcom,venus and fdc00000.qcom,vidc).
+	 */
+	.clks = { "core", "iface", "bus", "mbus" },
+	.clks_num = 4,
 	.max_load = 244800,
 	.hfi_version = HFI_VERSION_1XX,
 	.vmem_id = VIDC_RESOURCE_NONE,

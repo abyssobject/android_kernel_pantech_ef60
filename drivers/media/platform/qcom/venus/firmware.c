@@ -236,10 +236,14 @@ int venus_boot(struct venus_core *core)
 	core->fw.mem_size = mem_size;
 	core->fw.mem_phys = mem_phys;
 
+	/* ef60 bring-up breadcrumbs (console -> pstore survives a SoC reset) */
+	dev_info(dev, "ef60: fw loaded at %pa size %#zx, %s\n", &mem_phys, mem_size,
+		 core->use_tz ? "PAS auth_and_reset next" : "no-TZ boot next");
 	if (core->use_tz)
 		ret = qcom_pas_auth_and_reset(VENUS_PAS_ID);
 	else
 		ret = venus_boot_no_tz(core, mem_phys, mem_size);
+	dev_info(dev, "ef60: auth_and_reset/boot returned %d\n", ret);
 
 	if (ret)
 		return ret;
@@ -255,10 +259,14 @@ int venus_boot(struct venus_core *core)
 		 * cp_nonpixel_start = venus_sec_non_pixel/virtual-addr-pool[0]
 		 * cp_nonpixel_size = venus_sec_non_pixel/virtual-addr-pool[1]
 		 */
+		dev_info(dev, "ef60: mem_protect_video_var cp %#x+%#x nonpixel %#x+%#x next\n",
+			 res->cp_start, res->cp_size, res->cp_nonpixel_start,
+			 res->cp_nonpixel_size);
 		ret = qcom_scm_mem_protect_video_var(res->cp_start,
 						     res->cp_size,
 						     res->cp_nonpixel_start,
 						     res->cp_nonpixel_size);
+		dev_info(dev, "ef60: mem_protect_video_var returned %d\n", ret);
 		if (ret) {
 			qcom_pas_shutdown(VENUS_PAS_ID);
 			dev_err(dev, "set virtual address ranges fail (%d)\n",
