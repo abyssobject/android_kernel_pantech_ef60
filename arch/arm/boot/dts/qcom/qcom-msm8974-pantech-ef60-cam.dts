@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ef60 experiment: rear camera. The -camss tree with the IMX135 sensor
+ * driver in place of the rear id probe, connected to CSIPHY0 (four data
+ * lanes; vendor lane assignment 0x4320, lane mask 0x1f). The front sensor
+ * still has its id probe only. RAM boot tests only.
+ */
+#include "qcom-msm8974-pantech-ef60-camss.dts"
+
+&cci_i2c0 {
+	/delete-node/ camid-rear@10;
+
+	camera-sensor@10 {
+		compatible = "sony,imx135";
+		reg = <0x10>;
+		vdig-supply = <&pm8941_l3>;
+		vana-supply = <&pm8941_l17>;
+		vio-supply = <&pm8941_lvs2>;
+		vaf-supply = <&pm8941_l22>;
+		clocks = <&mmcc CAMSS_MCLK0_CLK>;
+		reset-gpios = <&tlmm 90 GPIO_ACTIVE_LOW>;
+		wp-gpios = <&tlmm 96 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ef60_cam_mclk0>, <&ef60_cam_rear_gpios>;
+		orientation = <1>;
+		rotation = <90>;
+
+		port {
+			imx135_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <166000000>;
+				remote-endpoint = <&csiphy0_ep>;
+			};
+		};
+	};
+};
+
+&camss {
+	ports {
+		port@0 {
+			reg = <0>;
+
+			csiphy0_ep: endpoint {
+				clock-lanes = <1>;
+				data-lanes = <0 2 3 4>;
+				remote-endpoint = <&imx135_ep>;
+			};
+		};
+	};
+};

@@ -147,6 +147,16 @@ config VIDEO_IMX111
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx111.
 
+config VIDEO_IMX135
+	tristate "Sony IMX135 sensor support"
+	depends on GPIOLIB
+	help
+	  This is a Video4Linux2 sensor driver for the Sony IMX135 camera
+	  (one 2104x1560 RAW10 mode; bring-up driver for the Pantech IM-A900).
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx135.
+
 config VIDEO_IMX208
 	tristate "Sony IMX208 sensor support"
 	help
