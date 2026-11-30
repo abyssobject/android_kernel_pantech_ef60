@@ -1153,8 +1153,20 @@ static struct wakeup_source *ef60_usb_ws;
  */
 static struct usb_gadget *ef60_gadget;
 static unsigned int ef60_usb_bad;
+static unsigned int ef60_usb_suspended;
 static void ef60_usb_heal(struct work_struct *work);
 static DECLARE_DELAYED_WORK(ef60_usb_heal_work, ef60_usb_heal);
+
+/*
+ * Bus-suspended for this many checks (30 s each) in a row -> reconnect. This board has no VBUS
+ * sensing (the external SMB349 charger, no extcon), so a host that went away - laptop carried
+ * to another place, PC in standby - and a host plugged in later both look like one long bus
+ * suspend: on 2026-11-30 the phone sat in that state from 06:49 and never showed up on the PC
+ * again after 09:09 (Windows saw no attach at all). A suspended gadget that is really in use
+ * is resumed by its host long before two minutes; reconnecting an idle one only costs a
+ * re-enumeration.
+ */
+#define EF60_USB_SUSPENDED_CHECKS	4
 
 static void ef60_usb_heal(struct work_struct *work)
 {
@@ -1162,6 +1174,19 @@ static void ef60_usb_heal(struct work_struct *work)
 
 	if (g) {
 		enum usb_device_state st = g->state;
+
+		if (st == USB_STATE_SUSPENDED) {
+			if (++ef60_usb_suspended >= EF60_USB_SUSPENDED_CHECKS) {
+				ef60_usb_suspended = 0;
+				dev_warn(&g->dev, "ef60: bus-suspended for %d s, reconnecting\n",
+					 EF60_USB_SUSPENDED_CHECKS * 30);
+				usb_gadget_disconnect(g);
+				msleep(500);
+				usb_gadget_connect(g);
+			}
+		} else {
+			ef60_usb_suspended = 0;
+		}
 
 		if (st != USB_STATE_NOTATTACHED && st != USB_STATE_SUSPENDED &&
 		    st != USB_STATE_CONFIGURED) {
