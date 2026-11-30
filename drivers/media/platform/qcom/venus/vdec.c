@@ -992,6 +992,17 @@ static int vdec_queue_setup(struct vb2_queue *q,
 		inst->output_buf_size = sizes[0];
 		*num_buffers = max(*num_buffers, out_num);
 		inst->num_output_bufs = *num_buffers;
+		/*
+		 * The HFI 1xx firmware is told the number of output buffers and
+		 * must have them all registered when the session continues.
+		 * DMABUF buffers are only registered at their first QBUF, and
+		 * Android's V4L2 Codec2 decoder calls STREAMON on an empty
+		 * CAPTURE queue: the MSM8974 firmware then stops with a fatal
+		 * error (vbuffer.c). Let vb2 start the queue once every buffer
+		 * has been queued.
+		 */
+		if (IS_V1(inst->core))
+			q->min_queued_buffers = *num_buffers;
 
 		mutex_lock(&inst->lock);
 		if (inst->codec_state == VENUS_DEC_STATE_CAPTURE_SETUP)
