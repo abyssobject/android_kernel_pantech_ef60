@@ -147,6 +147,16 @@ config VIDEO_IMX111
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx111.
 
+config VIDEO_S5K6B2YX
+	tristate "Samsung S5K6B2YX sensor support"
+	depends on GPIOLIB
+	help
+	  This is a Video4Linux2 sensor driver for the Samsung S5K6B2YX camera
+	  (one 1920x1088 RAW10 mode; bring-up driver for the Pantech IM-A900).
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called s5k6b2yx.
+
 config VIDEO_IMX135
 	tristate "Sony IMX135 sensor support"
 	depends on GPIOLIB

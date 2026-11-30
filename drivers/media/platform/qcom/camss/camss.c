@@ -4806,6 +4806,13 @@ static int vfe_parent_dev_ops_get(struct camss *camss, int id)
 		struct vfe_device *vfe = &camss->vfe[id];
 
 		ret = vfe_get(vfe);
+	} else if (camss->res->version == CAMSS_8x74) {
+		/*
+		 * MSM8974 has more CSIDs (four) than registered VFEs. Its CSIDs
+		 * are separate blocks behind the ISPIF and do not need "their"
+		 * VFE powered; without this CSID1..3 could not be powered up.
+		 */
+		ret = 0;
 	}
 
 	return ret;

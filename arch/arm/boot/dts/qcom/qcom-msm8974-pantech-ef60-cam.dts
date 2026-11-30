@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * ef60 experiment: rear camera. The -camss tree with the IMX135 sensor
- * driver in place of the rear id probe, connected to CSIPHY0 (four data
- * lanes; vendor lane assignment 0x4320, lane mask 0x1f). The front sensor
- * still has its id probe only. RAM boot tests only.
+ * ef60 experiment: cameras. The -camss tree with the sensor drivers in place
+ * of the id probes: IMX135 (rear) on CSIPHY0, four data lanes (vendor lane
+ * assignment 0x4320, lane mask 0x1f), S5K6B2YX (front) on CSIPHY2, two data
+ * lanes (lane mask 0x07). The "rotation" values are the usual ones for a
+ * portrait phone and are not checked against a picture yet. RAM boot tests
+ * only.
  */
 #include "qcom-msm8974-pantech-ef60-camss.dts"
 
@@ -35,6 +37,31 @@
 	};
 };
 
+&cci_i2c1 {
+	/delete-node/ camid-front@75;
+
+	camera-sensor@75 {
+		compatible = "samsung,s5k6b2yx";
+		reg = <0x75>;
+		vdig-supply = <&pm8941_lvs3>;
+		vana-supply = <&pm8941_l23>;
+		clocks = <&mmcc CAMSS_MCLK2_CLK>;
+		reset-gpios = <&tlmm 18 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ef60_cam_mclk2>, <&ef60_cam_front_gpios>;
+		orientation = <0>;
+		rotation = <270>;
+
+		port {
+			s5k6b2yx_ep: endpoint {
+				data-lanes = <1 2>;
+				link-frequencies = /bits/ 64 <229000000>;
+				remote-endpoint = <&csiphy2_ep>;
+			};
+		};
+	};
+};
+
 &camss {
 	ports {
 		port@0 {
@@ -44,6 +71,17 @@
 				clock-lanes = <1>;
 				data-lanes = <0 2 3 4>;
 				remote-endpoint = <&imx135_ep>;
+			};
+		};
+
+		/* vendor lane mask 0x07: the clock lane and two data lanes */
+		port@2 {
+			reg = <2>;
+
+			csiphy2_ep: endpoint {
+				clock-lanes = <1>;
+				data-lanes = <0 2>;
+				remote-endpoint = <&s5k6b2yx_ep>;
 			};
 		};
 	};
