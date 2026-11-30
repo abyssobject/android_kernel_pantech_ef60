@@ -158,6 +158,109 @@ static const struct camss_subdev_resources vfe_res_8x16[] = {
 	}
 };
 
+/*
+ * MSM8974: the same generation of blocks as MSM8916 (same register maps),
+ * three CSIPHYs, four CSIDs and two VFEs. There is no "ahb" clock. Only VFE0
+ * is registered for now: the second VFE shares the VBIF region with the first
+ * one and needs its own write master buffer sizes.
+ *
+ * Clock rates: only those of the lowest voltage corner of the vendor clock
+ * tables (CSI and PHY timer 100 MHz, VFE up to 133.33 MHz). Nothing in this
+ * driver votes for the CX rail, and a multimedia clock above its low corner
+ * without that vote has hard-hung this SoC before (Venus at 266.67 MHz).
+ * Add the higher rates together with a power domain performance vote.
+ */
+#define CSIPHY_RES_8X74(n)						\
+	{								\
+		.regulators = {},					\
+		.clock = { "top_ahb", "ispif_ahb",			\
+			   "csiphy" #n "_timer" },			\
+		.clock_rate = { { 0 },					\
+				{ 0 },					\
+				{ 100000000 } },			\
+		.reg = { "csiphy" #n, "csiphy" #n "_clk_mux" },	\
+		.interrupt = { "csiphy" #n },				\
+		.csiphy = {						\
+			.id = n,					\
+			.hw_ops = &csiphy_ops_2ph_1_0,			\
+			.formats = &csiphy_formats_8x16			\
+		}							\
+	}
+
+static const struct camss_subdev_resources csiphy_res_8x74[] = {
+	CSIPHY_RES_8X74(0),
+	CSIPHY_RES_8X74(1),
+	CSIPHY_RES_8X74(2),
+};
+
+#define CSID_RES_8X74(n)						\
+	{								\
+		.regulators = {						\
+			{ .supply = "vdda", .init_load_uA = 40000 }	\
+		},							\
+		.clock = { "top_ahb", "ispif_ahb", "csi" #n "_ahb",	\
+			   "csi" #n, "csi" #n "_phy", "csi" #n "_pix",	\
+			   "csi" #n "_rdi" },				\
+		.clock_rate = { { 0 },					\
+				{ 0 },					\
+				{ 0 },					\
+				{ 100000000 },				\
+				{ 0 },					\
+				{ 0 },					\
+				{ 0 } },				\
+		.reg = { "csid" #n },					\
+		.interrupt = { "csid" #n },				\
+		.csid = {						\
+			.hw_ops = &csid_ops_4_1,			\
+			.parent_dev_ops = &vfe_parent_dev_ops,		\
+			.formats = &csid_formats_4_1			\
+		}							\
+	}
+
+static const struct camss_subdev_resources csid_res_8x74[] = {
+	CSID_RES_8X74(0),
+	CSID_RES_8X74(1),
+	CSID_RES_8X74(2),
+	CSID_RES_8X74(3),
+};
+
+static const struct camss_subdev_resources ispif_res_8x74 = {
+	/* ISPIF */
+	.clock = { "top_ahb", "ispif_ahb",
+		   "csi0", "csi0_pix", "csi0_rdi",
+		   "csi1", "csi1_pix", "csi1_rdi",
+		   "csi2", "csi2_pix", "csi2_rdi",
+		   "csi3", "csi3_pix", "csi3_rdi" },
+	.clock_for_reset = { "vfe0", "csi_vfe0" },
+	.reg = { "ispif", "csi_clk_mux" },
+	.interrupt = { "ispif" },
+};
+
+static const struct camss_subdev_resources vfe_res_8x74[] = {
+	/* VFE0 */
+	{
+		.regulators = {},
+		.clock = { "top_ahb", "vfe0", "csi_vfe0",
+			   "vfe_ahb", "vfe_axi" },
+		.clock_rate = { { 0 },
+				{ 37500000, 50000000, 60000000, 80000000,
+				  100000000, 109090000, 133330000 },
+				{ 0 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "vfe0" },
+		.interrupt = { "vfe0" },
+		.vfe = {
+			.line_num = 3,
+			.has_vbif = true,
+			.vbif_name = "vfe_vbif",
+			.hw_ops = &vfe_ops_4_1,
+			.formats_rdi = &vfe_formats_rdi_8x16,
+			.formats_pix = &vfe_formats_pix_8x16
+		}
+	}
+};
+
 static const struct camss_subdev_resources csiphy_res_8x39[] = {
 	/* CSIPHY0 */
 	{
@@ -5393,6 +5496,7 @@ static int camss_probe(struct platform_device *pdev)
 	if (camss->res->version == CAMSS_8x16 ||
 	    camss->res->version == CAMSS_8x39 ||
 	    camss->res->version == CAMSS_8x53 ||
+	    camss->res->version == CAMSS_8x74 ||
 	    camss->res->version == CAMSS_8x96) {
 		camss->ispif = devm_kcalloc(dev, 1, sizeof(*camss->ispif), GFP_KERNEL);
 		if (!camss->ispif)
@@ -5511,6 +5615,17 @@ static void camss_remove(struct platform_device *pdev)
 
 	camss_genpd_cleanup(camss);
 }
+
+static const struct camss_resources msm8974_resources = {
+	.version = CAMSS_8x74,
+	.csiphy_res = csiphy_res_8x74,
+	.csid_res = csid_res_8x74,
+	.ispif_res = &ispif_res_8x74,
+	.vfe_res = vfe_res_8x74,
+	.csiphy_num = ARRAY_SIZE(csiphy_res_8x74),
+	.csid_num = ARRAY_SIZE(csid_res_8x74),
+	.vfe_num = ARRAY_SIZE(vfe_res_8x74),
+};
 
 static const struct camss_resources msm8916_resources = {
 	.version = CAMSS_8x16,
@@ -5748,6 +5863,7 @@ static const struct of_device_id camss_dt_match[] = {
 	{ .compatible = "qcom,msm8916-camss", .data = &msm8916_resources },
 	{ .compatible = "qcom,msm8939-camss", .data = &msm8939_resources },
 	{ .compatible = "qcom,msm8953-camss", .data = &msm8953_resources },
+	{ .compatible = "qcom,msm8974-camss", .data = &msm8974_resources },
 	{ .compatible = "qcom,msm8996-camss", .data = &msm8996_resources },
 	{ .compatible = "qcom,qcm2290-camss", .data = &qcm2290_resources },
 	{ .compatible = "qcom,qcs8300-camss", .data = &qcs8300_resources },

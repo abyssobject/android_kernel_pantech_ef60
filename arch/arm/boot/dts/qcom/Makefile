@@ -48,6 +48,7 @@ dtb-$(CONFIG_ARCH_QCOM) += \
 	qcom-msm8974-pantech-ef60.dtb \
 	qcom-msm8974-pantech-ef60-venus.dtb \
 	qcom-msm8974-pantech-ef60-camid.dtb \
+	qcom-msm8974-pantech-ef60-camss.dtb \
 	qcom-msm8974-pantech-ef60-audio.dtb \
 	qcom-msm8974-pantech-ef60-gpu.dtb \
 	qcom-msm8974-pantech-ef60-usbcon.dtb \

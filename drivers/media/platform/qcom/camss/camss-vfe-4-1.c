@@ -391,7 +391,10 @@ static int vfe_wm_get_ping_pong_status(struct vfe_device *vfe, u8 wm)
 static void vfe_bus_enable_wr_if(struct vfe_device *vfe, u8 enable)
 {
 	if (enable)
-		writel_relaxed(0x10000009, vfe->base + VFE_0_BUS_CFG);
+		/* VFE 4.0 (MSM8974): the vendor kernel's value */
+		writel_relaxed(vfe->camss->res->version == CAMSS_8x74 ?
+			       0x10000001 : 0x10000009,
+			       vfe->base + VFE_0_BUS_CFG);
 	else
 		writel_relaxed(0, vfe->base + VFE_0_BUS_CFG);
 }
@@ -735,6 +738,12 @@ static void vfe_set_qos(struct vfe_device *vfe)
 	u32 val = VFE_0_BUS_BDG_QOS_CFG_0_CFG;
 	u32 val7 = VFE_0_BUS_BDG_QOS_CFG_7_CFG;
 	int ret;
+
+	if (vfe->camss->res->version == CAMSS_8x74) {
+		/* VFE 4.0 on MSM8974 v2/v3 (vendor kernel, msm_isp40.c) */
+		val = 0xaaa9aaa9;
+		val7 = 0x0001aaa9;
+	}
 
 	writel_relaxed(val, vfe->base + VFE_0_BUS_BDG_QOS_CFG_0);
 	writel_relaxed(val, vfe->base + VFE_0_BUS_BDG_QOS_CFG_1);
