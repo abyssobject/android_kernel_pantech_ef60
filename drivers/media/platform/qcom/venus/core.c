@@ -583,14 +583,14 @@ static int venus_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_venus_shutdown;
 
-	dev_info(dev, "ef60: hfi_core_resume next\n");
+	dev_dbg(dev, "ef60: hfi_core_resume next\n");
 	ret = hfi_core_resume(core, true);
-	dev_info(dev, "ef60: hfi_core_resume returned %d, hfi_core_init next\n", ret);
+	dev_dbg(dev, "ef60: hfi_core_resume returned %d, hfi_core_init next\n", ret);
 	if (ret)
 		goto err_venus_shutdown;
 
 	ret = hfi_core_init(core);
-	dev_info(dev, "ef60: hfi_core_init returned %d\n", ret);
+	dev_dbg(dev, "ef60: hfi_core_init returned %d\n", ret);
 	if (ret)
 		goto err_venus_shutdown;
 
