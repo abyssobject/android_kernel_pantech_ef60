@@ -3,6 +3,7 @@
  * Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.
  * Copyright (C) 2017 Linaro Ltd.
  */
+#include <linux/dma-mapping.h>
 #include <linux/idr.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
@@ -1479,6 +1480,33 @@ int venus_helper_vb2_buf_prepare(struct vb2_buffer *vb)
 	if (vb->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
 	    vb2_plane_size(vb, 0) < inst->input_buf_size)
 		return -EINVAL;
+
+	/*
+	 * 32-bit ARM: the hardware reads memory, not the CPU's data cache. vb2
+	 * leaves the cache handling of an imported dmabuf to its exporter, and
+	 * the exporter only flushes when the buffer is mapped for this device
+	 * or when the writer brackets its accesses with DMA_BUF_IOCTL_SYNC.
+	 * Android's codec framework reuses its (already mapped) input buffers
+	 * without that, and the MSM8974 decoder then got stale bitstream data
+	 * (frames lost, or a firmware exception). Flush the payload here, page
+	 * by page: the pages behind the IOVA range need not be contiguous.
+	 */
+	if (IS_ENABLED(CONFIG_ARM) && vb->memory == VB2_MEMORY_DMABUF &&
+	    vb->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+		unsigned int off = vb->planes[0].data_offset;
+		unsigned int end = vb2_get_plane_payload(vb, 0);
+		dma_addr_t base = vb2_dma_contig_plane_dma_addr(vb, 0);
+
+		end = min_t(unsigned int, end, vb2_plane_size(vb, 0));
+		while (off < end) {
+			unsigned int n = min_t(unsigned int, end - off,
+					       PAGE_SIZE - offset_in_page(base + off));
+
+			dma_sync_single_for_device(inst->core->dev, base + off, n,
+						   DMA_TO_DEVICE);
+			off += n;
+		}
+	}
 
 	return 0;
 }
