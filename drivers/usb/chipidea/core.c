@@ -1436,6 +1436,18 @@ static int ci_resume(struct device *dev)
 	if (power_lost)
 		queue_work(system_freezable_wq, &ci->power_lost_work);
 
+	/*
+	 * A cable plugged in or pulled while the system slept raised no
+	 * B-session interrupt that was handled (the controller was in low
+	 * power mode and is no wakeup source), so vbus_active can be stale:
+	 * a phone whose host port lost power during the host's standby stayed
+	 * "not attached" after the port came back and never enumerated again
+	 * (ef60, 2026-11-30 22:31-23:58 PC standby). Compare the B-session
+	 * valid bit with our state on every system resume.
+	 */
+	if (ci->role == CI_ROLE_GADGET && !ci_otg_is_fsm_mode(ci) && !power_lost)
+		ci_handle_vbus_change(ci);
+
 	if (ci->supports_runtime_pm) {
 		pm_runtime_disable(dev);
 		pm_runtime_set_active(dev);
