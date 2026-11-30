@@ -880,7 +880,16 @@ static void ffs_user_copy_worker(struct work_struct *work)
 			kthread_use_mm(io_data->mm);
 			ret = ffs_copy_to_iter(io_data->buf, ret, &io_data->data);
 			kthread_unuse_mm(io_data->mm);
-			mmput(io_data->mm);
+			/*
+			 * Not mmput(): if the owner exited meanwhile (adbd being
+			 * restarted), this is the last reference and mmput() runs
+			 * exit_aio(), which waits for every request of that mm -
+			 * including this one, completed only below - on the very
+			 * workqueue that ffs_func_unbind() drains. The gadget then
+			 * never unbinds and USB is gone until a reboot (ef60,
+			 * 2026-11-30: pstore of the 18:20 boot).
+			 */
+			mmput_async(io_data->mm);
 		} else {
 			ret = -EFAULT;
 		}
