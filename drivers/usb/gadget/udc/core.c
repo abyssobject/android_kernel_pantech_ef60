@@ -1263,10 +1263,19 @@ void usb_gadget_set_state(struct usb_gadget *gadget,
 		 * is handled like any other bus event. Suspend is allowed again
 		 * once the cable is gone (VBUS removal -> NOTATTACHED).
 		 */
-		if (state != USB_STATE_NOTATTACHED)
-			__pm_stay_awake(ef60_usb_ws);
-		else
+		/*
+		 * "Powered" alone is VBUS without a host that talks to us: a
+		 * wall charger, or a host that has not reset the port yet. Give
+		 * a host 20 s to start enumerating, then allow suspend - a
+		 * phone on a charger must be able to sleep. (Before 2026-12-01
+		 * every state but NOTATTACHED held the wakeup source for good.)
+		 */
+		if (state == USB_STATE_NOTATTACHED)
 			__pm_relax(ef60_usb_ws);
+		else if (state == USB_STATE_POWERED)
+			__pm_wakeup_event(ef60_usb_ws, 20 * MSEC_PER_SEC);
+		else
+			__pm_stay_awake(ef60_usb_ws);
 		if (READ_ONCE(ef60_gadget) != gadget) {
 			WRITE_ONCE(ef60_gadget, gadget);
 			dev_info(&gadget->dev, "ef60: usb self-heal watching this gadget\n");
