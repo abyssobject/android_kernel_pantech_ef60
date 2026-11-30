@@ -1867,6 +1867,16 @@ static void gadget_unbind_driver(struct device *dev)
 	usb_gadget_udc_stop_locked(udc);
 	mutex_unlock(&udc->connect_lock);
 
+	/*
+	 * Without a gadget driver the controller is not attached to anything,
+	 * whatever state the last host left behind. The state was not updated
+	 * here, so on ef60 the USB wakeup source (held while the state is not
+	 * NOTATTACHED) stayed active after the USB functions were switched off
+	 * and the phone could not suspend at all (2026-12-01: 600 s with
+	 * "sys.usb.config none", not one suspend).
+	 */
+	usb_gadget_set_state(gadget, USB_STATE_NOTATTACHED);
+
 	mutex_lock(&udc_lock);
 	driver->is_bound = false;
 	udc->driver = NULL;
