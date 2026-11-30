@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ef60 experiment: camera sensor identification (drivers/misc/ef60_camid.c).
+ * The release device tree plus the CCI bus and one id-probe device per
+ * sensor. Supplies, voltages, pins and the master clock rate are the ones of
+ * the vendor device tree (msm8974-camera-sensor-ef60.dtsi, msm8974-regulator
+ * .dtsi) and the vendor power sequences (imx135.c, s5k6b2yx.c):
+ *   rear  Sony IMX135     CCI master 0, 0x20 (8 bit): L3 1.225 V digital,
+ *         L17 2.85 V analog, LVS2 io, L22 2.85 V autofocus, MCLK0 gpio15,
+ *         reset gpio90, EEPROM write protect gpio96
+ *   front Samsung S5K6B2YX CCI master 1, 0xea (8 bit): LVS3 digital,
+ *         L23 2.85 V analog, MCLK2 gpio17, reset gpio18
+ * Nothing is powered until a probe is requested through sysfs. RAM boot tests
+ * only.
+ */
+#include "qcom-msm8974-pantech-ef60-venus.dts"
+
+/* camera rails: the generic MTP values of the base file are not the phone's */
+&pm8941_l17 {
+	regulator-min-microvolt = <2850000>;
+	regulator-max-microvolt = <2850000>;
+};
+
+&pm8941_l22 {
+	regulator-min-microvolt = <2850000>;
+	regulator-max-microvolt = <2850000>;
+};
+
+&pm8941_l23 {
+	regulator-min-microvolt = <2850000>;
+	regulator-max-microvolt = <2850000>;
+};
+
+&tlmm {
+	ef60_cam_mclk0: ef60-cam-mclk0-state {
+		pins = "gpio15";
+		function = "cam_mclk0";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	ef60_cam_mclk2: ef60-cam-mclk2-state {
+		pins = "gpio17";
+		function = "cam_mclk2";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	ef60_cam_rear_gpios: ef60-cam-rear-gpios-state {
+		pins = "gpio90", "gpio96";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	ef60_cam_front_gpios: ef60-cam-front-gpios-state {
+		pins = "gpio18";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&cci {
+	status = "okay";
+};
+
+&cci_i2c0 {
+	camid-rear@10 {
+		compatible = "pantech,ef60-camid-imx135";
+		reg = <0x10>;
+		vdig-supply = <&pm8941_l3>;
+		vana-supply = <&pm8941_l17>;
+		vio-supply = <&pm8941_lvs2>;
+		vaf-supply = <&pm8941_l22>;
+		clocks = <&mmcc CAMSS_MCLK0_CLK>;
+		reset-gpios = <&tlmm 90 GPIO_ACTIVE_LOW>;
+		wp-gpios = <&tlmm 96 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ef60_cam_mclk0>, <&ef60_cam_rear_gpios>;
+	};
+};
+
+&cci_i2c1 {
+	camid-front@75 {
+		compatible = "pantech,ef60-camid-s5k6b2yx";
+		reg = <0x75>;
+		vdig-supply = <&pm8941_lvs3>;
+		vana-supply = <&pm8941_l23>;
+		clocks = <&mmcc CAMSS_MCLK2_CLK>;
+		reset-gpios = <&tlmm 18 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ef60_cam_mclk2>, <&ef60_cam_front_gpios>;
+	};
+};

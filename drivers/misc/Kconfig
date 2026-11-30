@@ -586,4 +586,12 @@ source "drivers/misc/keba/Kconfig"
 source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
 source "drivers/misc/issei/Kconfig"
+config EF60_CAMID
+	tristate "Pantech ef60 camera sensor id probe"
+	depends on I2C && OF
+	help
+	  Powers the camera sensors of the Pantech IM-A900 (ef60) up in the
+	  vendor order on request and reads their chip id over CCI. Bring-up
+	  aid for the camera; nothing is powered at boot.
+
 endmenu
