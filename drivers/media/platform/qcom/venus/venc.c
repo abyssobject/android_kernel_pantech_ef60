@@ -729,9 +729,16 @@ static int venc_set_properties(struct venus_inst *inst)
 		    ctr->profile.h264 == V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH)
 			h264_transform.enable_type = ctr->h264_8x8_transform;
 
-		ret = hfi_session_set_property(inst, ptype, &h264_transform);
-		if (ret)
-			return ret;
+		/*
+		 * Only the 4xx/6xx packet format has this property; with a 1xx or
+		 * 3xx firmware the packet could not even be built (-EINVAL) and no
+		 * H.264 encoder session ever started.
+		 */
+		if (IS_V4(inst->core) || IS_V6(inst->core)) {
+			ret = hfi_session_set_property(inst, ptype, &h264_transform);
+			if (ret)
+				return ret;
+		}
 
 		if (ctr->layer_bitrate) {
 			unsigned int i;
