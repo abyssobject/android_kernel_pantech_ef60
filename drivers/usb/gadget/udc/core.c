@@ -1263,8 +1263,18 @@ void usb_gadget_set_state(struct usb_gadget *gadget,
 		 * phone on a charger must be able to sleep. (Before 2026-12-01
 		 * every state but NOTATTACHED held the wakeup source for good.)
 		 */
+		/*
+		 * "Not attached" is the cable pulled - or the gadget driver taken away for a
+		 * moment with the cable in: adbd closes and reopens its FunctionFS files when
+		 * a transfer fails, which is exactly what happens when the host comes out of
+		 * standby and resets the port ("UsbFfs: connection terminated", 2026-12-02
+		 * 03:33:22). Releasing the wakeup source at once let the phone suspend in the
+		 * same millisecond, between adbd's close and init binding the gadget again;
+		 * it was back on the host 30 s later, when something else woke it. Stay awake
+		 * for the rebind; with the cable really gone this costs five seconds.
+		 */
 		if (state == USB_STATE_NOTATTACHED)
-			__pm_relax(ef60_usb_ws);
+			__pm_wakeup_event(ef60_usb_ws, 5 * MSEC_PER_SEC);
 		else if (state == USB_STATE_POWERED)
 			__pm_wakeup_event(ef60_usb_ws, 20 * MSEC_PER_SEC);
 		else
