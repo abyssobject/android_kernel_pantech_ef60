@@ -247,9 +247,16 @@ static const struct camss_subdev_resources vfe_res_8x74[] = {
 		.clock = { "top_ahb", "vfe0", "csi_vfe0",
 			   "vfe_ahb", "vfe_axi" },
 		.clock_rate = { { 0 },
-				{ 37500000, 50000000, 60000000, 80000000,
-				  100000000, 109090000, 133330000, 200000000,
-				  228570000, 266670000 },
+				/*
+				 * The generic estimate of the lowest usable VFE
+				 * rate (pixel rate * bpp / 64) is too low here:
+				 * IMX135 at 4208x3120 (359.68 Mpixel/s) got
+				 * 60 MHz and the RDI overflowed on every frame.
+				 * The vendor kernel runs the VFE at 266.67 MHz
+				 * always; offer only the top rate of the LOW
+				 * and of the NOMINAL corner.
+				 */
+				{ 133330000, 266670000 },
 				{ 0 },
 				{ 0 },
 				{ 0 } },

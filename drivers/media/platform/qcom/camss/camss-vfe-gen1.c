@@ -7,6 +7,9 @@
  * Copyright (C) 2020 Linaro Ltd.
  */
 
+#include <linux/dma-mapping.h>
+#include <linux/iommu.h>
+
 #include "camss.h"
 #include "camss-vfe.h"
 #include "camss-vfe-gen1.h"
@@ -14,6 +17,52 @@
 /* Max number of frame drop updates per frame */
 #define VFE_FRAME_DROP_UPDATES 2
 #define VFE_NEXT_SOF_MS 500
+
+/*
+ * With no buffer queued the write master addresses are set to 0 and the frame
+ * drop pattern is supposed to keep the hardware from writing. Behind an IOMMU
+ * a write that slips through faults harmlessly. Without one (MSM8974 here,
+ * whose RAM starts at physical address 0) it lands in somebody's memory: a
+ * capture with an overflowing RDI ended with init killed by SIGSEGV. So
+ * without an IOMMU every "no buffer" address is a scratch buffer of the size
+ * of a frame, allocated for the time the line streams.
+ */
+static int vfe_scratch_alloc(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	struct device *dev = vfe->camss->dev;
+	const struct v4l2_pix_format_mplane *pix = &line->video_out.active_fmt.fmt.pix_mp;
+	size_t size = 0;
+	unsigned int i;
+
+	line->scratch_addr = 0;
+	line->scratch_cpu = NULL;
+	if (device_iommu_mapped(dev))
+		return 0;
+
+	for (i = 0; i < pix->num_planes; i++)
+		size = max_t(size_t, size, pix->plane_fmt[i].sizeimage);
+	line->scratch_size = PAGE_ALIGN(size);
+	line->scratch_cpu = dma_alloc_coherent(dev, line->scratch_size, &line->scratch_addr,
+					       GFP_KERNEL);
+	if (!line->scratch_cpu) {
+		dev_err(dev, "no memory for the %zu byte scratch frame\n", line->scratch_size);
+		return -ENOMEM;
+	}
+	return 0;
+}
+
+static void vfe_scratch_free(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+
+	if (!line->scratch_cpu)
+		return;
+	dma_free_coherent(vfe->camss->dev, line->scratch_size, line->scratch_cpu,
+			  line->scratch_addr);
+	line->scratch_cpu = NULL;
+	line->scratch_addr = 0;
+}
 
 int vfe_gen1_halt(struct vfe_device *vfe)
 {
@@ -114,6 +163,9 @@ int vfe_gen1_disable(struct vfe_line *line)
 
 	mutex_unlock(&vfe->stream_lock);
 
+	/* the write masters of this line are off now */
+	vfe_scratch_free(line);
+
 	return 0;
 }
 
@@ -131,7 +183,7 @@ static void vfe_output_init_addrs(struct vfe_device *vfe,
 		if (output->buf[0])
 			ping_addr = output->buf[0]->addr[i];
 		else
-			ping_addr = 0;
+			ping_addr = line->scratch_addr;
 
 		if (output->buf[1])
 			pong_addr = output->buf[1]->addr[i];
@@ -340,6 +392,10 @@ int vfe_gen1_enable(struct vfe_line *line)
 	struct vfe_device *vfe = to_vfe(line);
 	int ret;
 
+	ret = vfe_scratch_alloc(line);
+	if (ret < 0)
+		return ret;
+
 	mutex_lock(&vfe->stream_lock);
 
 	if (!vfe->stream_count) {
@@ -378,6 +434,8 @@ error_get_output:
 
 	mutex_unlock(&vfe->stream_lock);
 
+	vfe_scratch_free(line);
+
 	return ret;
 }
 
@@ -392,7 +450,7 @@ static void vfe_output_update_ping_addr(struct vfe_device *vfe,
 		if (output->buf[0])
 			addr = output->buf[0]->addr[i];
 		else
-			addr = 0;
+			addr = line->scratch_addr;
 
 		vfe->ops_gen1->wm_set_ping_addr(vfe, output->wm_idx[i], addr);
 		if (sync)
@@ -411,7 +469,7 @@ static void vfe_output_update_pong_addr(struct vfe_device *vfe,
 		if (output->buf[1])
 			addr = output->buf[1]->addr[i];
 		else
-			addr = 0;
+			addr = line->scratch_addr;
 
 		vfe->ops_gen1->wm_set_pong_addr(vfe, output->wm_idx[i], addr);
 		if (sync)
