@@ -22,6 +22,7 @@
 
 /* Bluetooth HCI core. */
 
+#include <linux/delay.h>
 #include <linux/export.h>
 #include <linux/rfkill.h>
 #include <linux/debugfs.h>
@@ -907,7 +908,7 @@ static const struct rfkill_ops hci_rfkill_ops = {
 static void hci_power_on(struct work_struct *work)
 {
 	struct hci_dev *hdev = container_of(work, struct hci_dev, power_on);
-	int err;
+	int err, tries;
 
 	BT_DBG("%s", hdev->name);
 
@@ -921,6 +922,27 @@ static void hci_power_on(struct work_struct *work)
 	}
 
 	err = hci_dev_do_open(hdev);
+
+	/*
+	 * The power on that follows Set Public Address (HCI_CONFIG) is the only
+	 * way out of the configuration stage: while HCI_CONFIG is set the
+	 * controller is in neither index list and takes no management command,
+	 * and nothing queues this work again. A controller that misses a single
+	 * command here - WCNSS on MSM8974 now and then does not answer the HCI
+	 * Reset ("Opcode 0x0c03 failed: -110") - stayed invisible for the rest of
+	 * the boot, with the Bluetooth HAL waiting for its index. Try again a few
+	 * times before giving up.
+	 */
+	for (tries = 1; err == -ETIMEDOUT && tries <= 4 &&
+			hci_dev_test_flag(hdev, HCI_CONFIG); tries++) {
+		bt_dev_warn(hdev, "power on in the configuration stage timed out, retry %d",
+			    tries);
+		msleep(500);
+		err = hci_dev_do_open(hdev);
+		if (!err)
+			bt_dev_info(hdev, "configuration stage completed on retry %d", tries);
+	}
+
 	if (err < 0) {
 		hci_dev_lock(hdev);
 		mgmt_set_powered_failed(hdev, err);
