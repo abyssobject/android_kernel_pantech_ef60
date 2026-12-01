@@ -239,17 +239,45 @@ static const struct v4l2_ctrl_ops imx135_ctrl_ops = {
 	.s_ctrl = imx135_s_ctrl,
 };
 
-static int imx135_start(struct imx135 *imx)
+/*
+ * A sensor that does not answer after power-up gets a power cycle with a
+ * pause before the start is given up (seen with the phone's front sensor on
+ * the other CCI master; the same precaution here).
+ */
+#define IMX135_START_ATTEMPTS	3
+
+static int imx135_check_id(struct imx135 *imx)
 {
 	u16 id = 0;
+	int attempt, ret;
+
+	for (attempt = 0; attempt < IMX135_START_ATTEMPTS; attempt++) {
+		if (attempt) {
+			imx135_power_off(imx->dev);
+			msleep(60);
+			ret = imx135_power_on(imx->dev);
+			if (ret)
+				return ret;
+		}
+		ret = imx135_read16(imx, IMX135_REG_CHIP_ID, &id);
+		if (!ret && id == IMX135_CHIP_ID) {
+			if (attempt)
+				dev_info(imx->dev, "answered after %d power cycle(s)\n", attempt);
+			return 0;
+		}
+		dev_warn(imx->dev, "chip id 0x%04x (error %d), expected 0x%04x\n", id, ret,
+			 IMX135_CHIP_ID);
+	}
+	return ret ? ret : -ENODEV;
+}
+
+static int imx135_start(struct imx135 *imx)
+{
 	int ret;
 
-	ret = imx135_read16(imx, IMX135_REG_CHIP_ID, &id);
-	if (ret || id != IMX135_CHIP_ID) {
-		dev_err(imx->dev, "chip id 0x%04x (error %d), expected 0x%04x\n", id, ret,
-			IMX135_CHIP_ID);
-		return ret ? ret : -ENODEV;
-	}
+	ret = imx135_check_id(imx);
+	if (ret)
+		return ret;
 
 	ret = imx135_write_table(imx, imx135_init, ARRAY_SIZE(imx135_init));
 	if (!ret)
@@ -275,13 +303,14 @@ static int imx135_s_stream(struct v4l2_subdev *sd, int enable)
 			goto out;
 		ret = imx135_start(imx);
 		if (ret) {
-			pm_runtime_put(imx->dev);
+			pm_runtime_put_sync(imx->dev);
 			goto out;
 		}
 		imx->streaming = true;
 	} else if (!enable && imx->streaming) {
 		imx135_write(imx, IMX135_REG_MODE_SELECT, 0);
-		pm_runtime_put(imx->dev);
+		/* powered down now, not "soon": the next start is a clean power-up */
+		pm_runtime_put_sync(imx->dev);
 		imx->streaming = false;
 	}
 out:

@@ -134,7 +134,7 @@ static int s5k6b2_power_on(struct device *dev)
 		ret = clk_prepare_enable(s5k->mclk);
 	if (ret)
 		goto err_vana;
-	msleep(5);
+	msleep(10);
 	return 0;
 
 err_vana:
@@ -187,17 +187,46 @@ static const struct v4l2_ctrl_ops s5k6b2_ctrl_ops = {
 	.s_ctrl = s5k6b2_s_ctrl,
 };
 
-static int s5k6b2_start(struct s5k6b2 *s5k)
+/*
+ * The sensor does not always answer after power-up: switched on again a few
+ * seconds after it was switched off, the id read timed out on the CCI bus
+ * ("master 1 queue 0 timeout") about once in four starts. Power it down and
+ * up again, with a pause, before giving up.
+ */
+#define S5K6B2_START_ATTEMPTS	3
+
+static int s5k6b2_check_id(struct s5k6b2 *s5k)
 {
 	u16 id = 0;
+	int attempt, ret;
+
+	for (attempt = 0; attempt < S5K6B2_START_ATTEMPTS; attempt++) {
+		if (attempt) {
+			s5k6b2_power_off(s5k->dev);
+			msleep(60);
+			ret = s5k6b2_power_on(s5k->dev);
+			if (ret)
+				return ret;
+		}
+		ret = s5k6b2_read16(s5k, S5K6B2_REG_CHIP_ID, &id);
+		if (!ret && id == S5K6B2_CHIP_ID) {
+			if (attempt)
+				dev_info(s5k->dev, "answered after %d power cycle(s)\n", attempt);
+			return 0;
+		}
+		dev_warn(s5k->dev, "chip id 0x%04x (error %d), expected 0x%04x\n", id, ret,
+			 S5K6B2_CHIP_ID);
+	}
+	return ret ? ret : -ENODEV;
+}
+
+static int s5k6b2_start(struct s5k6b2 *s5k)
+{
 	int ret;
 
-	ret = s5k6b2_read16(s5k, S5K6B2_REG_CHIP_ID, &id);
-	if (ret || id != S5K6B2_CHIP_ID) {
-		dev_err(s5k->dev, "chip id 0x%04x (error %d), expected 0x%04x\n", id, ret,
-			S5K6B2_CHIP_ID);
-		return ret ? ret : -ENODEV;
-	}
+	ret = s5k6b2_check_id(s5k);
+	if (ret)
+		return ret;
 
 	ret = s5k6b2_write_table(s5k, s5k6b2yx_init, ARRAY_SIZE(s5k6b2yx_init));
 	if (!ret)
@@ -222,13 +251,14 @@ static int s5k6b2_s_stream(struct v4l2_subdev *sd, int enable)
 			goto out;
 		ret = s5k6b2_start(s5k);
 		if (ret) {
-			pm_runtime_put(s5k->dev);
+			pm_runtime_put_sync(s5k->dev);
 			goto out;
 		}
 		s5k->streaming = true;
 	} else if (!enable && s5k->streaming) {
 		s5k6b2_write(s5k, S5K6B2_REG_MODE_SELECT, 0);
-		pm_runtime_put(s5k->dev);
+		/* powered down now, not "soon": the next start is a clean power-up */
+		pm_runtime_put_sync(s5k->dev);
 		s5k->streaming = false;
 	}
 out:
