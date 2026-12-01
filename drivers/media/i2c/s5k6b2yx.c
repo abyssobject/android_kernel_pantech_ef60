@@ -33,6 +33,13 @@
 #define S5K6B2_REG_MODE_SELECT		0x0100
 #define S5K6B2_REG_GROUP_HOLD		0x0104
 #define S5K6B2_REG_COARSE_TIME		0x0202
+/*
+ * Analogue gain as the phone's vendor library programs it: a 16 bit code,
+ * 32 = 1x, up to 0x200 = 16x.
+ */
+#define S5K6B2_REG_ANALOG_GAIN		0x0204
+#define S5K6B2_GAIN_UNITY		32
+#define S5K6B2_GAIN_MAX			0x200
 
 #define S5K6B2_MCLK_RATE		19200000
 #define S5K6B2_LINK_FREQ		229000000
@@ -166,6 +173,10 @@ static int s5k6b2_s_ctrl(struct v4l2_ctrl *ctrl)
 			ret = s5k6b2_write(s5k, S5K6B2_REG_COARSE_TIME + 1, ctrl->val & 0xff);
 		if (!ret)
 			ret = s5k6b2_write(s5k, S5K6B2_REG_GROUP_HOLD, 0);
+	} else if (ctrl->id == V4L2_CID_ANALOGUE_GAIN) {
+		ret = s5k6b2_write(s5k, S5K6B2_REG_ANALOG_GAIN, ctrl->val >> 8);
+		if (!ret)
+			ret = s5k6b2_write(s5k, S5K6B2_REG_ANALOG_GAIN + 1, ctrl->val & 0xff);
 	}
 
 	pm_runtime_put(s5k->dev);
@@ -317,10 +328,11 @@ static int s5k6b2_init_ctrls(struct s5k6b2 *s5k)
 				 S5K6B2_FRAME_LENGTH - S5K6B2_HEIGHT);
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	/* the gain register's code-to-gain relation is not known: no gain control yet */
 	v4l2_ctrl_new_std(h, &s5k6b2_ctrl_ops, V4L2_CID_EXPOSURE, 1,
 			  S5K6B2_FRAME_LENGTH - S5K6B2_EXPOSURE_OFFSET, 1,
 			  S5K6B2_FRAME_LENGTH - S5K6B2_EXPOSURE_OFFSET);
+	v4l2_ctrl_new_std(h, &s5k6b2_ctrl_ops, V4L2_CID_ANALOGUE_GAIN, S5K6B2_GAIN_UNITY,
+			  S5K6B2_GAIN_MAX, 1, S5K6B2_GAIN_UNITY);
 	v4l2_ctrl_new_fwnode_properties(h, &s5k6b2_ctrl_ops, &props);
 
 	if (h->error) {
