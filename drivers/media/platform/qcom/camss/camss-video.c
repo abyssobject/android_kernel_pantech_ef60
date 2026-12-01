@@ -714,10 +714,19 @@ int msm_video_register(struct camss_video *video, struct v4l2_device *v4l2_dev,
 	 * is only one contiguous range behind an IOMMU; without one the
 	 * memory itself has to be contiguous.
 	 */
-	if (device_iommu_mapped(video->camss->dev))
+	if (device_iommu_mapped(video->camss->dev)) {
 		q->mem_ops = &vb2_dma_sg_memops;
-	else
+	} else {
 		q->mem_ops = &vb2_dma_contig_memops;
+		/*
+		 * Let user space ask for cached buffers
+		 * (V4L2_MEMORY_FLAG_NON_COHERENT). A coherent buffer is
+		 * mapped uncached on ARM; software that processes the raw
+		 * frames (no ISP path on MSM8974 here) read it at 130-230 MB/s
+		 * instead of 1 GB/s.
+		 */
+		q->allow_cache_hints = 1;
+	}
 	q->ops = &msm_video_vb2_q_ops;
 	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	q->io_modes = VB2_DMABUF | VB2_MMAP | VB2_READ;
