@@ -229,6 +229,7 @@ struct ci_hdrc {
 	struct usb_role_switch		*role_switch;
 	struct work_struct		work;
 	struct work_struct		power_lost_work;
+	struct delayed_work		host_check_work;
 	struct workqueue_struct		*wq;
 
 	struct dma_pool			*qh_pool;

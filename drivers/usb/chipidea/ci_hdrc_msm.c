@@ -59,8 +59,31 @@ struct ci_hdrc_msm {
 	bool hsic;
 	bool lpm_wakeup;
 	struct alarm vbus_poll_alarm;
+	int async_irq;
+	bool async_armed;
 	void __iomem *base;
 };
+
+/*
+ * The interrupt of the controller in low power mode. With the PHY clock
+ * stopped the core interrupt cannot fire; what the PHY's comparators see
+ * (VBUS appearing) arrives on a line of its own, the vendor's "async_irq"
+ * (msm_otg: rising edge, enabled and wake-armed only in low power mode).
+ * Only the core interrupt was described for this controller, so a cable
+ * plugged into a sleeping phone was noticed by the once-a-minute alarm at
+ * best.
+ *
+ * The interrupt only has to end the system suspend; ci_resume() takes the
+ * controller out of low power mode and re-reads the session-valid bit.
+ */
+static irqreturn_t ci_hdrc_msm_async_irq(int irq, void *data)
+{
+	struct ci_hdrc_msm *msm_ci = data;
+
+	pm_wakeup_event(msm_ci->ci->dev.parent, 2000);
+	dev_info(msm_ci->ci->dev.parent, "cable event in low power mode\n");
+	return IRQ_HANDLED;
+}
 
 /*
  * Second line for cable detection during system sleep. The asynchronous PHY
@@ -111,12 +134,22 @@ static void ci_hdrc_msm_enter_lpm(struct ci_hdrc *ci, bool enable)
 			hw_write(ci, OP_USBCMD,
 				 HS_USBCMD_ASYNC_INTR_CTRL | HS_USBCMD_ULPI_STP_CTRL,
 				 HS_USBCMD_ASYNC_INTR_CTRL | HS_USBCMD_ULPI_STP_CTRL);
+		if (wake && msm_ci->async_irq > 0 && !msm_ci->async_armed) {
+			msm_ci->async_armed = true;
+			enable_irq_wake(msm_ci->async_irq);
+			enable_irq(msm_ci->async_irq);
+		}
 		if (msm_ci->lpm_wakeup)
 			alarm_start_timer(&msm_ci->vbus_poll_alarm,
 					  ktime_set(CI_HDRC_MSM_VBUS_POLL_S, 0), true);
 	} else {
 		if (msm_ci->lpm_wakeup)
 			alarm_try_to_cancel(&msm_ci->vbus_poll_alarm);
+		if (msm_ci->async_armed) {
+			msm_ci->async_armed = false;
+			disable_irq(msm_ci->async_irq);
+			disable_irq_wake(msm_ci->async_irq);
+		}
 		hw_write(ci, OP_USBCMD,
 			 HS_USBCMD_ASYNC_INTR_CTRL | HS_USBCMD_ULPI_STP_CTRL, 0);
 		if (lpm)
@@ -345,6 +378,23 @@ static int ci_hdrc_msm_probe(struct platform_device *pdev)
 	}
 
 	ci->ci = plat_ci;
+
+	if (ci->lpm_wakeup) {
+		ci->async_irq = platform_get_irq_byname_optional(pdev, "async");
+		if (ci->async_irq > 0) {
+			ret = devm_request_irq(&pdev->dev, ci->async_irq,
+					       ci_hdrc_msm_async_irq,
+					       IRQF_TRIGGER_RISING | IRQF_NO_AUTOEN,
+					       "ci_hdrc_msm_async", ci);
+			if (ret) {
+				dev_warn(&pdev->dev,
+					 "no asynchronous interrupt (%d)\n", ret);
+				ci->async_irq = 0;
+			} else {
+				device_init_wakeup(&pdev->dev, true);
+			}
+		}
+	}
 
 	pm_runtime_set_active(&pdev->dev);
 	pm_runtime_no_callbacks(&pdev->dev);

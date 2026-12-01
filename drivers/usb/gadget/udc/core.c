@@ -1153,21 +1153,20 @@ static struct wakeup_source *ef60_usb_ws;
  */
 static struct usb_gadget *ef60_gadget;
 static unsigned int ef60_usb_bad;
-static unsigned int ef60_usb_suspended;
 static void ef60_usb_heal(struct work_struct *work);
 static DECLARE_DELAYED_WORK(ef60_usb_heal_work, ef60_usb_heal);
 
 /*
- * Bus-suspended for this many checks (30 s each) in a row -> reconnect. This board has no VBUS
- * sensing (the external SMB349 charger, no extcon), so a host that went away - laptop carried
- * to another place, PC in standby - and a host plugged in later both look like one long bus
- * suspend: on 2026-11-30 the phone sat in that state from 06:49 and never showed up on the PC
- * again after 09:09 (Windows saw no attach at all). A suspended gadget that is really in use
- * is resumed by its host long before two minutes; reconnecting an idle one only costs a
- * re-enumeration.
+ * A host that suspends the bus (a PC in standby) is left alone, however long it takes: the
+ * wakeup source keeps the phone up, the controller keeps running and answers when the host
+ * resumes or resets the port. An earlier version reconnected after two minutes of bus
+ * suspend. That was the cause of the phone vanishing from a PC after standby (2026-12-01,
+ * reproduced 2026-12-02 with a four minute standby): the reconnect dropped the gadget to
+ * "not attached", the wakeup source was released, the phone went to suspend-to-idle within
+ * 0.2 s with the controller in low power mode, and a controller in low power mode does not
+ * see the host coming back. The vendor kernel never lets the controller sleep while a host
+ * is on the cable either (msm_otg_suspend() returns -EBUSY).
  */
-#define EF60_USB_SUSPENDED_CHECKS	4
-
 static void ef60_usb_heal(struct work_struct *work)
 {
 	struct usb_gadget *g = READ_ONCE(ef60_gadget);
@@ -1175,25 +1174,18 @@ static void ef60_usb_heal(struct work_struct *work)
 	if (g) {
 		enum usb_device_state st = g->state;
 
-		if (st == USB_STATE_SUSPENDED) {
-			if (++ef60_usb_suspended >= EF60_USB_SUSPENDED_CHECKS) {
-				ef60_usb_suspended = 0;
-				dev_warn(&g->dev, "ef60: bus-suspended for %d s, reconnecting\n",
-					 EF60_USB_SUSPENDED_CHECKS * 30);
-				usb_gadget_disconnect(g);
-				msleep(500);
-				usb_gadget_connect(g);
-			}
-		} else {
-			ef60_usb_suspended = 0;
-		}
-
+		/*
+		 * Stuck half way through enumeration. Not "powered": that is a host which has
+		 * not reset the port yet (asleep), or a charger - nothing a reconnect can change.
+		 */
 		if (st != USB_STATE_NOTATTACHED && st != USB_STATE_SUSPENDED &&
-		    st != USB_STATE_CONFIGURED) {
+		    st != USB_STATE_CONFIGURED && st != USB_STATE_POWERED) {
 			if (++ef60_usb_bad >= 2) {
 				ef60_usb_bad = 0;
 				dev_warn(&g->dev, "ef60: attached but not configured (state %d), reconnecting\n", st);
 				usb_gadget_disconnect(g);
+				/* the disconnect released the wakeup source; stay up for the connect */
+				__pm_wakeup_event(ef60_usb_ws, 3 * MSEC_PER_SEC);
 				msleep(500);
 				usb_gadget_connect(g);
 			}
@@ -1204,43 +1196,44 @@ static void ef60_usb_heal(struct work_struct *work)
 	schedule_delayed_work(&ef60_usb_heal_work, 30 * HZ);
 }
 
-/*
- * ef60: coming back from system suspend with the gadget still "suspended" means the
- * controller slept through whatever the host did meanwhile (2026-11-29: the PC woke from
- * Modern Standby and reset the port while the phone was in suspend-to-idle; the phone kept
- * its stale SUSPENDED state, the self-heal above leaves that state alone, and the phone never
- * appeared on the bus again). Since the bus-suspend fix the wakeup source keeps the phone up
- * whenever a cable is attached, so this should not happen any more; if it does, make the
- * host enumerate the phone again instead of waiting for a cable replug.
+/**
+ * usb_gadget_expect_host - the pull-up was just switched on
+ * @gadget: the gadget
+ *
+ * ef60: stay awake for the moment the controller driver needs to look at the lines
+ * (usb_gadget_host_present()). Not while a host already holds the wakeup source.
  */
-static void ef60_usb_resume_reconnect(struct work_struct *work)
+void usb_gadget_expect_host(struct usb_gadget *gadget)
 {
-	struct usb_gadget *g = READ_ONCE(ef60_gadget);
+	if (ef60_usb_ws && gadget->state <= USB_STATE_POWERED)
+		__pm_wakeup_event(ef60_usb_ws, 3 * MSEC_PER_SEC);
+}
+EXPORT_SYMBOL_GPL(usb_gadget_expect_host);
 
-	if (g && g->state == USB_STATE_SUSPENDED) {
-		dev_warn(&g->dev, "ef60: still bus-suspended after system resume, reconnecting\n");
-		usb_gadget_disconnect(g);
-		msleep(500);
-		usb_gadget_connect(g);
+/**
+ * usb_gadget_host_present - a host is on the cable although it has not reset the port
+ * @gadget: the gadget
+ *
+ * Called by the controller driver when, with the pull-up on, D+ is high and D- low: the
+ * pull-down resistors of a host port (a charger ties the lines together). ef60: such a host
+ * is asleep or slow, not absent - stay awake for it as the vendor kernel does for a
+ * "standard downstream port", so that the controller is running when the host resets the
+ * port. Released when the cable goes (state "not attached").
+ */
+void usb_gadget_host_present(struct usb_gadget *gadget)
+{
+	if (ef60_usb_ws && gadget->state <= USB_STATE_POWERED) {
+		__pm_stay_awake(ef60_usb_ws);
+		pr_info("ef60 usb: host on the cable, not enumerating yet - staying awake\n");
 	}
 }
-static DECLARE_DELAYED_WORK(ef60_usb_resume_work, ef60_usb_resume_reconnect);
-
-static int ef60_usb_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
-{
-	/* give a host that is merely resuming the bus a moment to do so first */
-	if (action == PM_POST_SUSPEND)
-		schedule_delayed_work(&ef60_usb_resume_work, 3 * HZ);
-	return NOTIFY_DONE;
-}
-static struct notifier_block ef60_usb_pm_nb = { .notifier_call = ef60_usb_pm_notify };
+EXPORT_SYMBOL_GPL(usb_gadget_host_present);
 
 static int __init ef60_usb_ws_init(void)
 {
 	if (of_machine_is_compatible("pantech,ef60")) {
 		ef60_usb_ws = wakeup_source_register(NULL, "ef60-usb-gadget");
 		schedule_delayed_work(&ef60_usb_heal_work, 60 * HZ);
-		register_pm_notifier(&ef60_usb_pm_nb);
 	}
 	return 0;
 }

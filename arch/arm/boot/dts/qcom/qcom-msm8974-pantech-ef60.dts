@@ -1008,6 +1008,15 @@
 	 * had to reboot it after re-plugging).
 	 */
 	wakeup-source;
+
+	/*
+	 * The second interrupt of the controller (vendor: "async_irq", rising
+	 * edge): what the PHY sees while its clock is stopped. The core
+	 * interrupt cannot fire in low power mode.
+	 */
+	interrupts = <GIC_SPI 134 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 140 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "core", "async";
 };
 
 &usb_hs1_phy {

@@ -1975,6 +1975,44 @@ static int ci_udc_selfpowered(struct usb_gadget *_gadget, int is_on)
 /* Change Data+ pullup status
  * this func is used by usb_gadget_connect/disconnect
  */
+/* PORTSC line status: D+ (bit 11) and D- (bit 10) */
+#define CI_PORTSC_LS		(BIT(11) | BIT(10))
+#define CI_PORTSC_LS_J		BIT(11)
+
+/*
+ * One second after the pull-up was switched on and the host still has not
+ * reset the port: look at the lines. D+ high (our pull-up) and D- low (the
+ * pull-down of a host port) is a host that is asleep or slow - a PC in
+ * standby keeps VBUS up. A charger ties D+ and D- together (both high), an
+ * open cable has no VBUS. Tell the gadget core, which decides whether the
+ * system may sleep meanwhile: this driver takes the pull-up away on system
+ * suspend and stops the PHY clock, so a sleeping system is not there when
+ * the host wakes up and resets the port.
+ */
+static void ci_udc_host_check(struct work_struct *work)
+{
+	struct ci_hdrc *ci = container_of(to_delayed_work(work), struct ci_hdrc,
+					  host_check_work);
+	bool checked = false;
+	u32 ls = 0;
+
+	spin_lock_irq(&ci->lock);
+	if (!ci->in_lpm && ci->vbus_active && ci->driver &&
+	    ci->gadget.state <= USB_STATE_POWERED &&
+	    hw_read(ci, OP_USBCMD, USBCMD_RS)) {
+		ls = hw_read(ci, OP_PORTSC, CI_PORTSC_LS);
+		checked = true;
+	}
+	spin_unlock_irq(&ci->lock);
+
+	if (!checked)
+		return;
+	dev_info(ci->dev, "no reset from a host 1 s after the pull-up: D+ %s, D- %s\n",
+		 ls & BIT(11) ? "high" : "low", ls & BIT(10) ? "high" : "low");
+	if (ls == CI_PORTSC_LS_J)
+		usb_gadget_host_present(&ci->gadget);
+}
+
 static int ci_udc_pullup(struct usb_gadget *_gadget, int is_on)
 {
 	struct ci_hdrc *ci = container_of(_gadget, struct ci_hdrc, gadget);
@@ -1987,10 +2025,15 @@ static int ci_udc_pullup(struct usb_gadget *_gadget, int is_on)
 		return 0;
 
 	pm_runtime_get_sync(ci->dev);
-	if (is_on)
+	if (is_on) {
 		hw_write(ci, OP_USBCMD, USBCMD_RS, USBCMD_RS);
-	else
+		/* a host that does not reset the port: see ci_udc_host_check() */
+		usb_gadget_expect_host(_gadget);
+		mod_delayed_work(system_dfl_wq, &ci->host_check_work, HZ);
+	} else {
 		hw_write(ci, OP_USBCMD, USBCMD_RS, 0);
+		cancel_delayed_work(&ci->host_check_work);
+	}
 
 	if (ci->platdata->notify_event) {
 		_gadget->connected = is_on;
@@ -2309,6 +2352,7 @@ static int udc_start(struct ci_hdrc *ci)
 		ci->gadget.is_otg = 1;
 
 	INIT_LIST_HEAD(&ci->gadget.ep_list);
+	INIT_DELAYED_WORK(&ci->host_check_work, ci_udc_host_check);
 
 	/* alloc resources */
 	ci->qh_pool = dma_pool_create("ci_hw_qh", dev->parent,
@@ -2359,6 +2403,7 @@ static void udc_stop(struct ci_hdrc *ci)
 {
 	ci_udc_enable_vbus_irq(ci, false);
 	usb_del_gadget_udc(&ci->gadget);
+	cancel_delayed_work_sync(&ci->host_check_work);
 	ci->vbus_active = 0;
 
 	destroy_eps(ci);
