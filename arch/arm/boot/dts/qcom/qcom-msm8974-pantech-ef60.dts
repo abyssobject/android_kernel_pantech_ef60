@@ -587,6 +587,18 @@
 	status = "okay";
 };
 
+/*
+ * Camera light: the PM8941 flash LED peripheral (vendor: qcom,leds@d300,
+ * "led:flash_torch"). Torch mode only; the vendor kernel drives it on this
+ * board without a boost regulator.
+ */
+&pm8941_1 {
+	flash-led@d300 {
+		compatible = "qcom,pm8941-flash-led";
+		reg = <0xd300>;
+	};
+};
+
 &pm8941_gpios {
 	gpio_keys_pin_a: gpio-keys-active-state {
 		pins = "gpio2", "gpio5", "gpio7";
