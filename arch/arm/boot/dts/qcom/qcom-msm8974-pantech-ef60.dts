@@ -983,6 +983,17 @@
 	hnp-disable;
 	srp-disable;
 	adp-disable;
+
+	/*
+	 * Notice a cable that is plugged in while the phone sleeps: the PHY's
+	 * VBUS comparators stay on in low power mode, the controller interrupt
+	 * wakes the system, and as a second line the system wakes once a
+	 * minute to re-read the session-valid bit (ci_hdrc_msm_enter_lpm()).
+	 * Without this the phone stayed invisible to the PC, and did not start
+	 * charging, until something else woke it (2026-12-01: twice the owner
+	 * had to reboot it after re-plugging).
+	 */
+	wakeup-source;
 };
 
 &usb_hs1_phy {

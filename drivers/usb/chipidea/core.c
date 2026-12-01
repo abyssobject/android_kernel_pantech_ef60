@@ -1220,6 +1220,13 @@ static int ci_hdrc_probe(struct platform_device *pdev)
 		ci_hdrc_otg_fsm_start(ci);
 
 	device_set_wakeup_capable(&pdev->dev, true);
+	/*
+	 * "wakeup-source" on the controller node of the glue: the controller
+	 * interrupt wakes the system (cable detection in low power mode where
+	 * the glue supports it) without anyone having to write to sysfs.
+	 */
+	if (dev->parent && device_property_read_bool(dev->parent, "wakeup-source"))
+		device_wakeup_enable(&pdev->dev);
 	dbg_create_files(ci);
 
 	return 0;

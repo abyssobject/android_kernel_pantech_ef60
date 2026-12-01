@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Copyright (c) 2010, Code Aurora Forum. All rights reserved. */
 
+#include <linux/alarmtimer.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -15,6 +16,7 @@
 #include <linux/of.h>
 
 #include "ci.h"
+#include "bits.h"
 
 #define HS_PHY_AHB_MODE			0x0098
 
@@ -26,6 +28,19 @@
 #define HS_PHY_ULPI_TX_PKT_EN_CLR_FIX	BIT(19)
 
 #define HSPHY_SESS_VLD_CTRL		BIT(25)
+
+/*
+ * USBCMD bits of the MSM link for low power mode: with the PHY clock stopped
+ * the PHY can still raise the (level) interrupt asynchronously, e.g. when
+ * VBUS appears; STP blocks data from the PHY meanwhile.
+ */
+#define HS_USBCMD_ASYNC_INTR_CTRL	BIT(29)
+#define HS_USBCMD_ULPI_STP_CTRL		BIT(30)
+
+/* vendor registers of the integrated (45 nm) ULPI PHY, as used by msm_otg */
+#define HS_PHY_ULPI_INT_LATCH		0x14	/* clear on read */
+#define HS_PHY_ULPI_LPM_CFG		0x30
+#define HS_PHY_ULPI_LPM_COMPARATORS_ON	0x01
 
 /* Vendor base starts at 0x200 beyond CI base */
 #define HS_PHY_CTRL			0x0040
@@ -42,8 +57,72 @@ struct ci_hdrc_msm {
 	struct reset_controller_dev rcdev;
 	bool secondary_phy;
 	bool hsic;
+	bool lpm_wakeup;
+	struct alarm vbus_poll_alarm;
 	void __iomem *base;
 };
+
+/*
+ * Second line for cable detection during system sleep. The asynchronous PHY
+ * interrupt below is the vendor's mechanism, but it cannot be tested without
+ * somebody pulling and plugging the cable. What is proven on this hardware is
+ * that every system resume re-reads the session-valid bit (ci_resume()) and
+ * attaches the gadget when a cable has appeared. So wake the system once a
+ * minute while the controller is in low power mode: a cable plugged into a
+ * sleeping phone is then noticed after 60 s at the latest, whatever the
+ * interrupt does. The alarm only has to end the suspend; it has no work.
+ */
+#define CI_HDRC_MSM_VBUS_POLL_S		60
+
+static void ci_hdrc_msm_vbus_poll_alarm(struct alarm *alarm, ktime_t now)
+{
+}
+
+/*
+ * Low power mode with cable detection (boards with "wakeup-source" on the
+ * controller node).
+ *
+ * Mainline only stops the PHY clock (PHCD). Nothing then tells the system
+ * that a cable was plugged in while it slept: the Pantech IM-A900 stayed
+ * invisible to the host - and did not start charging - until something else
+ * woke it. The vendor driver (msm_otg_suspend(), PHY controlled VBUS) keeps
+ * the PHY's VBUS/ID comparators on in low power mode and enables the
+ * asynchronous interrupt; the controller interrupt is then a wakeup source
+ * (ci_suspend() arms it when the device may wake the system). Same sequence
+ * here: clear the PHY's interrupt latch, comparators on, PHCD, then
+ * ASYNC_INTR_CTRL | ULPI_STP_CTRL; undone in the reverse order.
+ */
+static void ci_hdrc_msm_enter_lpm(struct ci_hdrc *ci, bool enable)
+{
+	struct ci_hdrc_msm *msm_ci = dev_get_drvdata(ci->dev->parent);
+	bool lpm = !!hw_read(ci, OP_PORTSC, PORTSC_PHCD(0));
+	bool wake = msm_ci->lpm_wakeup && !msm_ci->hsic && ci->ulpi_ops.write;
+
+	if (enable) {
+		if (lpm)
+			return;
+		if (wake) {
+			ci->ulpi_ops.read(ci->dev, HS_PHY_ULPI_INT_LATCH);
+			ci->ulpi_ops.write(ci->dev, HS_PHY_ULPI_LPM_CFG,
+					   HS_PHY_ULPI_LPM_COMPARATORS_ON);
+		}
+		hw_write(ci, OP_PORTSC, PORTSC_PHCD(0), PORTSC_PHCD(0));
+		if (wake)
+			hw_write(ci, OP_USBCMD,
+				 HS_USBCMD_ASYNC_INTR_CTRL | HS_USBCMD_ULPI_STP_CTRL,
+				 HS_USBCMD_ASYNC_INTR_CTRL | HS_USBCMD_ULPI_STP_CTRL);
+		if (msm_ci->lpm_wakeup)
+			alarm_start_timer(&msm_ci->vbus_poll_alarm,
+					  ktime_set(CI_HDRC_MSM_VBUS_POLL_S, 0), true);
+	} else {
+		if (msm_ci->lpm_wakeup)
+			alarm_try_to_cancel(&msm_ci->vbus_poll_alarm);
+		hw_write(ci, OP_USBCMD,
+			 HS_USBCMD_ASYNC_INTR_CTRL | HS_USBCMD_ULPI_STP_CTRL, 0);
+		if (lpm)
+			hw_write(ci, OP_PORTSC, PORTSC_PHCD(0), 0);
+	}
+}
 
 static int
 ci_hdrc_msm_por_reset(struct reset_controller_dev *r, unsigned long id)
@@ -191,6 +270,12 @@ static int ci_hdrc_msm_probe(struct platform_device *pdev)
 			  CI_HDRC_OVERRIDE_AHB_BURST |
 			  CI_HDRC_OVERRIDE_PHY_CONTROL;
 	ci->pdata.notify_event = ci_hdrc_msm_notify_event;
+	ci->lpm_wakeup = of_property_read_bool(pdev->dev.of_node, "wakeup-source");
+	if (ci->lpm_wakeup) {
+		ci->pdata.enter_lpm = ci_hdrc_msm_enter_lpm;
+		alarm_init(&ci->vbus_poll_alarm, ALARM_BOOTTIME,
+			   ci_hdrc_msm_vbus_poll_alarm);
+	}
 
 	reset = devm_reset_control_get(&pdev->dev, "core");
 	if (IS_ERR(reset))
