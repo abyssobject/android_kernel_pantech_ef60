@@ -8,12 +8,15 @@
  * power sequence is the one of the vendor kernel (imx135.c), already proven
  * on mainline by the id probe (drivers/misc/ef60_camid.c).
  *
- * One mode for now: 2104x1560 (2x2 binning) RAW10 at 30 fps over four lanes,
- * 332 Mbit/s per lane with the 19.2 MHz master clock:
- *   PLL 19.2 MHz / 12 * 415 = 664 MHz, output system divider 2
- *   -> link frequency 166 MHz, 132.8 Mpixel/s on the bus.
- * The full resolution modes need a CSI clock above the lowest voltage corner
- * on MSM8974 and are left out until the camera subsystem votes for it.
+ * Two modes of the vendor library, RAW10 over four lanes with the 19.2 MHz
+ * master clock (PLL = 19.2 MHz / 12 * multiplier, lane rate = PLL / output
+ * system divider, bus pixel rate = lane rate * 4 / 10):
+ *   2104x1560 (2x2 binning), 30 fps: multiplier 415, divider 2 -> 332 Mbit/s
+ *     per lane, link frequency 166 MHz, 132.8 Mpixel/s (the default)
+ *   4208x3120 (full), 24 fps: multiplier 562, divider 1 -> 899.2 Mbit/s per
+ *     lane, link frequency 449.6 MHz, 359.68 Mpixel/s. On MSM8974 this needs
+ *     the 200 MHz CSI clock, i.e. the camera subsystem's CX nominal vote.
+ * The line length is 4572 in both modes.
  */
 #include <linux/clk.h>
 #include <linux/delay.h>
@@ -39,18 +42,39 @@
 #define IMX135_REG_VENDOR_START		0x3a43	/* written before streaming by the vendor */
 
 #define IMX135_MCLK_RATE		19200000
-#define IMX135_LINK_FREQ		166000000
-#define IMX135_PIXEL_RATE		132800000
-#define IMX135_WIDTH			2104
-#define IMX135_HEIGHT			1560
 #define IMX135_LINE_LENGTH		4572
-#define IMX135_FRAME_LENGTH		1936
 #define IMX135_EXPOSURE_OFFSET		4	/* vendor "vert_offset" */
-#define IMX135_EXPOSURE_DEFAULT		0x0cc8	/* the mode table's own value, capped below */
 
-static const s64 imx135_link_freqs[] = { IMX135_LINK_FREQ };
+static const s64 imx135_link_freqs[] = { 166000000, 449600000 };
+
+struct imx135_mode {
+	u32 width;
+	u32 height;
+	u32 frame_length;
+	unsigned int link_freq_index;
+	s64 pixel_rate;
+	const struct imx135_reg *regs;
+	unsigned int nregs;
+};
+
+/* the first entry is the default */
+static const struct imx135_mode imx135_modes[] = {
+	{
+		.width = 2104, .height = 1560, .frame_length = 1936,
+		.link_freq_index = 0, .pixel_rate = 132800000,
+		.regs = imx135_mode_2104x1560,
+		.nregs = ARRAY_SIZE(imx135_mode_2104x1560),
+	}, {
+		.width = 4208, .height = 3120, .frame_length = 3276,
+		.link_freq_index = 1, .pixel_rate = 359680000,
+		.regs = imx135_mode_4208x3120,
+		.nregs = ARRAY_SIZE(imx135_mode_4208x3120),
+	},
+};
 
 struct imx135 {
+	const struct imx135_mode *mode;
+	struct v4l2_ctrl *link_freq, *pixel_rate, *hblank, *vblank;
 	struct device *dev;
 	struct i2c_client *client;
 	struct v4l2_subdev sd;
@@ -229,8 +253,7 @@ static int imx135_start(struct imx135 *imx)
 
 	ret = imx135_write_table(imx, imx135_init, ARRAY_SIZE(imx135_init));
 	if (!ret)
-		ret = imx135_write_table(imx, imx135_mode_2104x1560,
-					 ARRAY_SIZE(imx135_mode_2104x1560));
+		ret = imx135_write_table(imx, imx->mode->regs, imx->mode->nregs);
 	if (!ret)
 		ret = __v4l2_ctrl_handler_setup(&imx->ctrls);
 	if (!ret)
@@ -266,10 +289,10 @@ out:
 	return ret;
 }
 
-static void imx135_fill_format(struct v4l2_mbus_framefmt *fmt)
+static void imx135_fill_format(const struct imx135_mode *mode, struct v4l2_mbus_framefmt *fmt)
 {
-	fmt->width = IMX135_WIDTH;
-	fmt->height = IMX135_HEIGHT;
+	fmt->width = mode->width;
+	fmt->height = mode->height;
 	fmt->code = MEDIA_BUS_FMT_SBGGR10_1X10;
 	fmt->field = V4L2_FIELD_NONE;
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
@@ -287,25 +310,53 @@ static int imx135_enum_mbus_code(struct v4l2_subdev *sd, struct v4l2_subdev_stat
 static int imx135_enum_frame_size(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index || fse->code != MEDIA_BUS_FMT_SBGGR10_1X10)
+	if (fse->index >= ARRAY_SIZE(imx135_modes) || fse->code != MEDIA_BUS_FMT_SBGGR10_1X10)
 		return -EINVAL;
-	fse->min_width = fse->max_width = IMX135_WIDTH;
-	fse->min_height = fse->max_height = IMX135_HEIGHT;
+	fse->min_width = fse->max_width = imx135_modes[fse->index].width;
+	fse->min_height = fse->max_height = imx135_modes[fse->index].height;
 	return 0;
 }
 
-/* one fixed mode: get and set both report it */
-static int imx135_get_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
-				 struct v4l2_subdev_format *format)
+/* called with the control handler lock (= the sub-device state lock) held */
+static void imx135_update_ctrls(struct imx135 *imx, const struct imx135_mode *mode)
 {
-	imx135_fill_format(&format->format);
+	int exp_max = mode->frame_length - IMX135_EXPOSURE_OFFSET;
+	int hblank = IMX135_LINE_LENGTH - mode->width;
+	int vblank = mode->frame_length - mode->height;
+
+	__v4l2_ctrl_s_ctrl(imx->link_freq, mode->link_freq_index);
+	__v4l2_ctrl_s_ctrl_int64(imx->pixel_rate, mode->pixel_rate);
+	__v4l2_ctrl_modify_range(imx->hblank, hblank, hblank, 1, hblank);
+	__v4l2_ctrl_modify_range(imx->vblank, vblank, vblank, 1, vblank);
+	/* a full frame by default, as in the vendor mode tables */
+	__v4l2_ctrl_modify_range(imx->exposure, 1, exp_max, 1, exp_max);
+	if (imx->exposure->val > exp_max)
+		__v4l2_ctrl_s_ctrl(imx->exposure, exp_max);
+}
+
+static int imx135_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
+			     struct v4l2_subdev_format *format)
+{
+	struct imx135 *imx = to_imx135(sd);
+	const struct imx135_mode *mode;
+
+	mode = v4l2_find_nearest_size(imx135_modes, ARRAY_SIZE(imx135_modes), width, height,
+				      format->format.width, format->format.height);
+	imx135_fill_format(mode, &format->format);
 	*v4l2_subdev_state_get_format(state, format->pad) = format->format;
+
+	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
+		if (imx->streaming && mode != imx->mode)
+			return -EBUSY;
+		imx->mode = mode;
+		imx135_update_ctrls(imx, mode);
+	}
 	return 0;
 }
 
 static int imx135_init_state(struct v4l2_subdev *sd, struct v4l2_subdev_state *state)
 {
-	imx135_fill_format(v4l2_subdev_state_get_format(state, 0));
+	imx135_fill_format(&imx135_modes[0], v4l2_subdev_state_get_format(state, 0));
 	return 0;
 }
 
@@ -317,7 +368,7 @@ static const struct v4l2_subdev_pad_ops imx135_pad_ops = {
 	.enum_mbus_code = imx135_enum_mbus_code,
 	.enum_frame_size = imx135_enum_frame_size,
 	.get_fmt = v4l2_subdev_get_fmt,
-	.set_fmt = imx135_get_set_format,
+	.set_fmt = imx135_set_format,
 };
 
 static const struct v4l2_subdev_ops imx135_subdev_ops = {
@@ -333,7 +384,10 @@ static int imx135_init_ctrls(struct imx135 *imx)
 {
 	struct v4l2_ctrl_handler *h = &imx->ctrls;
 	struct v4l2_fwnode_device_properties props;
-	struct v4l2_ctrl *ctrl;
+	const struct imx135_mode *mode = imx->mode;
+	int exp_max = mode->frame_length - IMX135_EXPOSURE_OFFSET;
+	int hblank = IMX135_LINE_LENGTH - mode->width;
+	int vblank = mode->frame_length - mode->height;
 	int ret;
 
 	ret = v4l2_fwnode_device_parse(imx->dev, &props);
@@ -343,26 +397,25 @@ static int imx135_init_ctrls(struct imx135 *imx)
 	v4l2_ctrl_handler_init(h, 8);
 	h->lock = &imx->lock;
 
-	ctrl = v4l2_ctrl_new_int_menu(h, NULL, V4L2_CID_LINK_FREQ, 0, 0, imx135_link_freqs);
-	if (ctrl)
-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	v4l2_ctrl_new_std(h, NULL, V4L2_CID_PIXEL_RATE, IMX135_PIXEL_RATE, IMX135_PIXEL_RATE, 1,
-			  IMX135_PIXEL_RATE);
-	ctrl = v4l2_ctrl_new_std(h, NULL, V4L2_CID_HBLANK, IMX135_LINE_LENGTH - IMX135_WIDTH,
-				 IMX135_LINE_LENGTH - IMX135_WIDTH, 1,
-				 IMX135_LINE_LENGTH - IMX135_WIDTH);
-	if (ctrl)
-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	ctrl = v4l2_ctrl_new_std(h, NULL, V4L2_CID_VBLANK, IMX135_FRAME_LENGTH - IMX135_HEIGHT,
-				 IMX135_FRAME_LENGTH - IMX135_HEIGHT, 1,
-				 IMX135_FRAME_LENGTH - IMX135_HEIGHT);
-	if (ctrl)
-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	/* the mode table's exposure is longer than this frame; the vendor library clamps too */
+	/* these four follow the mode (imx135_update_ctrls) */
+	imx->link_freq = v4l2_ctrl_new_int_menu(h, NULL, V4L2_CID_LINK_FREQ,
+						ARRAY_SIZE(imx135_link_freqs) - 1,
+						mode->link_freq_index, imx135_link_freqs);
+	if (imx->link_freq)
+		imx->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	imx->pixel_rate = v4l2_ctrl_new_std(h, NULL, V4L2_CID_PIXEL_RATE,
+					    imx135_modes[0].pixel_rate,
+					    imx135_modes[ARRAY_SIZE(imx135_modes) - 1].pixel_rate,
+					    1, mode->pixel_rate);
+	imx->hblank = v4l2_ctrl_new_std(h, NULL, V4L2_CID_HBLANK, hblank, hblank, 1, hblank);
+	if (imx->hblank)
+		imx->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	imx->vblank = v4l2_ctrl_new_std(h, NULL, V4L2_CID_VBLANK, vblank, vblank, 1, vblank);
+	if (imx->vblank)
+		imx->vblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	/* a full frame by default, as in the vendor mode tables */
 	imx->exposure = v4l2_ctrl_new_std(h, &imx135_ctrl_ops, V4L2_CID_EXPOSURE, 1,
-					  IMX135_FRAME_LENGTH - IMX135_EXPOSURE_OFFSET, 1,
-					  min(IMX135_EXPOSURE_DEFAULT,
-					      IMX135_FRAME_LENGTH - IMX135_EXPOSURE_OFFSET));
+					  exp_max, 1, exp_max);
 	/* register value 0..224: gain = 256 / (256 - value), 1x..8x (vendor max gain 8) */
 	imx->gain = v4l2_ctrl_new_std(h, &imx135_ctrl_ops, V4L2_CID_ANALOGUE_GAIN, 0, 224, 1, 0);
 	v4l2_ctrl_new_fwnode_properties(h, &imx135_ctrl_ops, &props);
@@ -387,6 +440,7 @@ static int imx135_probe(struct i2c_client *client)
 		return -ENOMEM;
 	imx->dev = dev;
 	imx->client = client;
+	imx->mode = &imx135_modes[0];
 	mutex_init(&imx->lock);
 
 	imx->vdig = devm_regulator_get(dev, "vdig");
@@ -437,7 +491,7 @@ static int imx135_probe(struct i2c_client *client)
 		dev_err_probe(dev, ret, "sub-device registration\n");
 		goto err_pm;
 	}
-	dev_info(dev, "imx135 registered (2104x1560 RAW10, 4 lanes, nothing powered)\n");
+	dev_info(dev, "imx135 registered (2104x1560 and 4208x3120 RAW10, 4 lanes, nothing powered)\n");
 	return 0;
 
 err_pm:
