@@ -26,6 +26,7 @@
 		pinctrl-0 = <&ef60_cam_mclk0>, <&ef60_cam_rear_gpios>;
 		orientation = <1>;
 		rotation = <90>;
+		lens-focus = <&imx135_lens>;
 
 		port {
 			imx135_ep: endpoint {
@@ -34,6 +35,21 @@
 				remote-endpoint = <&csiphy0_ep>;
 			};
 		};
+	};
+
+	/*
+	 * Focus actuator of the rear camera module: the vendor's
+	 * "qcom,actuator@e0" (8 bit address 0xe0) on CCI master 0, a WV560
+	 * closed loop voice coil driver (ACTUATOR_HVCM in the vendor kernel),
+	 * on the module's autofocus rail L22 (2.85 V, vendor cam_rvaf). A scan
+	 * of the bus with the sensor streaming finds the sensor, the EEPROM
+	 * (0x50-0x57) and 0x70; nothing at 0x0c, where the DW9714 named in the
+	 * vendor's tuning files would be.
+	 */
+	imx135_lens: lens@70 {
+		compatible = "pantech,wv560";
+		reg = <0x70>;
+		vcc-supply = <&pm8941_l22>;
 	};
 };
 
