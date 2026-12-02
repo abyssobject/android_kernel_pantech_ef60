@@ -1331,6 +1331,9 @@ static void rpm_smd_unregister_icc(void *data)
 	platform_device_unregister(icc_pdev);
 }
 
+/* set once the clocks are registered, for the late clean-up below */
+static const struct rpm_smd_clk_desc *rpmcc_desc;
+
 static int rpm_smd_clk_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -1409,11 +1412,53 @@ static int rpm_smd_clk_probe(struct platform_device *pdev)
 			goto err;
 	}
 
+	rpmcc_desc = desc;
+
 	return 0;
 err:
 	dev_err(&pdev->dev, "Error registering SMD clock driver (%d)\n", ret);
 	return ret;
 }
+
+/*
+ * The handoff votes for every clock in both sets, so that nothing stops
+ * before its consumer shows up. A clock that still has no consumer once the
+ * system is up keeps that vote in the sleep set for good, and with it the
+ * RPM keeps XO and the buffers running whenever this processor sleeps. The
+ * vendor kernel drops such handed off clocks in its late init; do that for
+ * the sleep set here (the active set stays as handed off: there are users
+ * the clock framework does not know about). A consumer that comes later
+ * votes through the clock operations as usual.
+ */
+static int __init clk_smd_rpm_drop_unused_sleep_votes(void)
+{
+	const struct rpm_smd_clk_desc *desc = rpmcc_desc;
+	unsigned int dropped = 0;
+	size_t i;
+
+	if (!desc)
+		return 0;
+
+	mutex_lock(&rpm_smd_clk_lock);
+	for (i = 0; i < desc->num_clks; i++) {
+		struct clk_smd_rpm *r = desc->clks[i];
+
+		/* once per resource: at the one that votes in the sleep set */
+		if (!r || r->active_only)
+			continue;
+		if (clk_hw_is_prepared(&r->hw))
+			continue;
+		if (!clk_smd_rpm_set_rate_sleep(r, 0))
+			dropped++;
+	}
+	mutex_unlock(&rpm_smd_clk_lock);
+
+	pr_info("clk-smd-rpm: sleep set votes of %u unused clocks dropped\n",
+		dropped);
+
+	return 0;
+}
+late_initcall_sync(clk_smd_rpm_drop_unused_sleep_votes);
 
 static struct platform_driver rpm_smd_clk_driver = {
 	.driver = {

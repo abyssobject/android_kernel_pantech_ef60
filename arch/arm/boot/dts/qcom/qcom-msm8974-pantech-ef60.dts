@@ -447,6 +447,17 @@
 	status = "disabled";
 };
 
+/*
+ * The clocks of this processor need XO only while it is awake: take the
+ * active-only vote. With the plain one every prepared GCC clock (the modem's
+ * boot clocks stay on for good) keeps XO voted in the RPM's sleep set.
+ */
+&gcc {
+	clocks = <&rpmcc RPM_SMD_XO_A_CLK_SRC>,
+		 <&sleep_clk>;
+	clock-names = "xo",
+		      "sleep_clk";
+};
 &tlmm {
 	smb_i2c_default: smb-i2c-default-state {
 		pins = "gpio83", "gpio84";
