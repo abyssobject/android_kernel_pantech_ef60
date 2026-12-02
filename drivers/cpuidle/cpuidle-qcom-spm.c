@@ -21,8 +21,11 @@
 #include <linux/suspend.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <soc/qcom/spm.h>
+#include <clocksource/arm_arch_timer.h>
 
+#include <asm/arch_timer.h>
 #include <asm/barrier.h>
+#include <asm/cacheflush.h>
 #include <asm/proc-fns.h>
 #include <asm/suspend.h>
 
@@ -44,7 +47,13 @@ static u32 qcom_pc_l2_flag = QCOM_SCM_CPU_PWR_DOWN_L2_ON;
 
 static int qcom_pm_collapse(unsigned long int unused)
 {
-	qcom_scm_cpu_power_down(READ_ONCE(qcom_pc_l2_flag));
+	u32 flag = READ_ONCE(qcom_pc_l2_flag);
+
+	/* the L2 loses its contents: nothing may be left in it but copies */
+	if (flag == QCOM_SCM_CPU_PWR_DOWN_L2_OFF)
+		flush_cache_all();
+
+	qcom_scm_cpu_power_down(flag);
 
 	/*
 	 * Returns here only if there was a pending interrupt and we did not
@@ -53,11 +62,12 @@ static int qcom_pm_collapse(unsigned long int unused)
 	return -1;
 }
 
-static int qcom_cpu_spc(struct spm_driver_data *drv)
+static int qcom_cpu_collapse(struct spm_driver_data *drv,
+			     enum pm_sleep_mode mode)
 {
 	int ret;
 
-	spm_set_low_power_mode(drv, PM_SLEEP_MODE_SPC);
+	spm_set_low_power_mode(drv, mode);
 	ret = cpu_suspend(0, qcom_pm_collapse);
 	/*
 	 * ARM common code executes WFI without calling into our driver and
@@ -68,6 +78,11 @@ static int qcom_cpu_spc(struct spm_driver_data *drv)
 	spm_set_low_power_mode(drv, PM_SLEEP_MODE_STBY);
 
 	return ret;
+}
+
+static int qcom_cpu_spc(struct spm_driver_data *drv)
+{
+	return qcom_cpu_collapse(drv, PM_SLEEP_MODE_SPC);
 }
 
 static __cpuidle int spm_enter_idle_state(struct cpuidle_device *dev,
@@ -97,13 +112,25 @@ static bool qcom_spm_in_deep;
  * How far the L2 goes down in "deep" (the L2 SAW of MSM8974):
  * 0  retention, what the SAW does by itself whenever all cores are down
  * 1  GDHS (head switches off, vendor "l2_cache_gdhs": no RPM involved)
+ * 2  off, with the RPM told (vendor "l2_cache_pc"): the core's and the L2's
+ *    SAW run their "pc" sequences, which hand over to the RPM, and the vMPM
+ *    is given to the RPM with the wake-up time. The RPM may then switch to
+ *    the sleep set and, if nothing votes against it, take XO and the supply
+ *    down; only what the MPM sees ends that. Experimental: deep_wake_s
+ *    bounds the sleep (0: no timer, the MPM's interrupts only).
  * Only reachable through deep, where one core is left and decides alone.
  */
 static unsigned int deep_l2;
 module_param(deep_l2, uint, 0644);
-MODULE_PARM_DESC(deep_l2, "L2 mode in deep sleep: 0 retention, 1 GDHS");
+MODULE_PARM_DESC(deep_l2, "L2 mode in deep sleep: 0 retention, 1 GDHS, 2 off with RPM");
+
+static unsigned int deep_wake_s = 20;
+module_param(deep_wake_s, uint, 0644);
+MODULE_PARM_DESC(deep_wake_s, "deep_l2=2: MPM timer wake-up after this many seconds (0 none)");
 
 static struct spm_driver_data *qcom_l2_spm;
+
+extern int qcom_mpm_enter_sleep(u64 wakeup);
 
 extern void qcom_smp_set_die_wait(void (*wait)(unsigned int cpu));
 
@@ -154,15 +181,35 @@ static int qcom_spm_suspend_enter(suspend_state_t state)
 
 	ret = cpu_cluster_pm_enter();
 	if (!ret) {
-		bool gdhs = deep_l2 == 1 && qcom_l2_spm;
+		unsigned int l2 = qcom_l2_spm ? READ_ONCE(deep_l2) : 0;
+		bool gdhs = l2 == 1;
+		bool rpm = l2 == 2 && IS_ENABLED(CONFIG_QCOM_MPM);
 
-		if (gdhs) {
+		if (rpm) {
+			u64 wake = ~0ULL;
+
+			if (deep_wake_s)
+				wake = __arch_counter_get_cntpct() +
+				       (u64)deep_wake_s * arch_timer_get_rate();
+			if (qcom_mpm_enter_sleep(wake))
+				rpm = false;
+		}
+
+		if (rpm) {
+			spm_set_low_power_mode(qcom_l2_spm, PM_SLEEP_MODE_PC);
+			WRITE_ONCE(qcom_pc_l2_flag, QCOM_SCM_CPU_PWR_DOWN_L2_OFF);
+			qcom_cpu_collapse(spm, PM_SLEEP_MODE_PC);
+			WRITE_ONCE(qcom_pc_l2_flag, QCOM_SCM_CPU_PWR_DOWN_L2_ON);
+			spm_set_low_power_mode(qcom_l2_spm, PM_SLEEP_MODE_STBY);
+			pr_info("qcom-spm: deep with L2 off and RPM notify left\n");
+		} else if (gdhs) {
 			/* the L2 data's "RET" slot is the GDHS sequence */
 			spm_set_low_power_mode(qcom_l2_spm, PM_SLEEP_MODE_RET);
 			WRITE_ONCE(qcom_pc_l2_flag, QCOM_SCM_CPU_PWR_DOWN_L2_GDHS);
 		}
 
-		qcom_cpu_spc(spm);
+		if (!rpm)
+			qcom_cpu_spc(spm);
 
 		if (gdhs) {
 			WRITE_ONCE(qcom_pc_l2_flag, QCOM_SCM_CPU_PWR_DOWN_L2_ON);

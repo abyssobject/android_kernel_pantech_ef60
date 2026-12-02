@@ -311,6 +311,30 @@ static int mpm_pd_power_off(struct generic_pm_domain *genpd)
 	return 0;
 }
 
+/*
+ * For platforms without a power domain above the MPM (MSM8974: the last core
+ * of the system sleep calls this itself, as the vendor's msm_mpm_enter_sleep()
+ * does): write the wake-up time into the two timer words in front of the
+ * enable words - an absolute value of the 19.2 MHz system counter, all ones
+ * for "no timer" - and tell the RPM to take the vMPM over.
+ */
+static struct qcom_mpm_priv *qcom_mpm_single;
+
+int qcom_mpm_enter_sleep(u64 wakeup)
+{
+	struct qcom_mpm_priv *priv = qcom_mpm_single;
+
+	if (!priv)
+		return -ENODEV;
+
+	writel_relaxed(lower_32_bits(wakeup), priv->base);
+	writel_relaxed(upper_32_bits(wakeup), priv->base + 4);
+	wmb();
+
+	return mpm_pd_power_off(&priv->genpd);
+}
+EXPORT_SYMBOL_GPL(qcom_mpm_enter_sleep);
+
 static bool gic_hwirq_is_mapped(struct mpm_gic_map *maps, int cnt, u32 hwirq)
 {
 	int i;
@@ -466,6 +490,8 @@ static int qcom_mpm_probe(struct platform_device *pdev, struct device_node *pare
 			       "qcom_mpm", priv);
 	if (ret)
 		goto remove_domain;
+
+	qcom_mpm_single = priv;
 
 	return 0;
 

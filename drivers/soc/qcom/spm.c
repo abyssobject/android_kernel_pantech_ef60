@@ -199,11 +199,21 @@ static const struct spm_reg_data spm_reg_8974_8084_cpu  = {
 	.reg_offset = spm_reg_offset_v2_1,
 	.spm_cfg = 0x1,
 	.spm_dly = 0x3C102800,
+	/*
+	 * WFI at 0, standalone power collapse at 3, and at 21 the vendor's
+	 * "pc" of MSM8974 (qcom,saw2-spm-cmd-pc): the same as the standalone
+	 * one but for its seventh command, 0x07 instead of 0x03 - the power
+	 * collapse of the last core that goes with the RPM. Nothing selects
+	 * it unless asked to (PM_SLEEP_MODE_PC).
+	 */
 	.seq = { 0x03, 0x0B, 0x0F, 0x00, 0x20, 0x80, 0x10, 0xE8, 0x5B, 0x03,
 		0x3B, 0xE8, 0x5B, 0x82, 0x10, 0x0B, 0x30, 0x06, 0x26, 0x30,
-		0x0F },
+		0x0F,
+		0x00, 0x20, 0x80, 0x10, 0xE8, 0x5B, 0x07, 0x3B, 0xE8, 0x5B,
+		0x82, 0x10, 0x0B, 0x30, 0x06, 0x26, 0x30, 0x0F },
 	.start_index[PM_SLEEP_MODE_STBY] = 0,
 	.start_index[PM_SLEEP_MODE_SPC] = 3,
+	.start_index[PM_SLEEP_MODE_PC] = 21,
 };
 
 /*
