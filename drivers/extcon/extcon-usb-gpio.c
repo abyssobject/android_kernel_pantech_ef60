@@ -32,6 +32,7 @@ struct usb_extcon_info {
 
 	unsigned long debounce_jiffies;
 	int last_vbus;
+	bool awake_on_vbus;
 	struct delayed_work wq_detcable;
 };
 
@@ -87,6 +88,20 @@ static void usb_extcon_detect_cable(struct work_struct *work)
 	if (info->vbus_gpiod && info->last_vbus != !!vbus) {
 		info->last_vbus = !!vbus;
 		dev_info(info->dev, "VBUS %s\n", vbus ? "present" : "gone");
+		/*
+		 * "linux,awake-on-vbus": no system sleep for as long as the cable
+		 * is in. A sleep that takes the USB PHY down makes the device
+		 * vanish from a host for good, and it can begin at times when
+		 * nothing else holds the system up: before the gadget is bound
+		 * during boot, after it is unbound in a shutdown, while a host
+		 * takes its time to enumerate.
+		 */
+		if (info->awake_on_vbus) {
+			if (vbus)
+				pm_stay_awake(info->dev);
+			else
+				pm_relax(info->dev);
+		}
 	}
 }
 
@@ -207,6 +222,10 @@ static int usb_extcon_probe(struct platform_device *pdev)
 	 */
 	if (device_property_read_bool(dev, "wakeup-source"))
 		device_wakeup_enable(&pdev->dev);
+	if (device_property_read_bool(dev, "linux,awake-on-vbus")) {
+		device_wakeup_enable(&pdev->dev);
+		info->awake_on_vbus = true;
+	}
 
 	/* Perform initial detection */
 	usb_extcon_detect_cable(&info->wq_detcable.work);

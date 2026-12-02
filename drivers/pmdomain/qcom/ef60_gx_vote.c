@@ -17,6 +17,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 
 /* set once the "ef60-cx-vote" node holds CX at NORMAL or above (read by ef60-krait-cpufreq) */
 bool ef60_cx_nominal_voted;
@@ -60,6 +61,9 @@ static int ef60_gx_vote_probe(struct platform_device *pdev)
 		return ret;
 	}
 	ret = dev_pm_genpd_set_performance_state(dev, level);
+	/* for the system sleep callbacks: the GFX level to come back to (0: the CX vote) */
+	dev_set_drvdata(dev, (void *)(unsigned long)
+			(of_node_name_eq(dev->of_node, "ef60-cx-vote") ? 0 : level));
 	if (of_node_name_eq(dev->of_node, "ef60-cx-vote")) {
 		/* CX for the Krait HFPLLs: stock needs NORMAL (level 4) above 998.4 MHz */
 		dev_info(dev, "ef60: VDD_CX corner vote on, level %u (ret %d)\n", level, ret);
@@ -81,12 +85,54 @@ static void ef60_gx_vote_remove(struct platform_device *pdev)
 	dev_info(&pdev->dev, "ef60: VDD_GFX corner vote off\n");
 }
 
+/*
+ * System sleep. Left alone, genpd switches the domain of a device off in the
+ * noirq phase and on again in the resume one. For an RPM domain that is a
+ * request to the RPM at a time when its answer cannot arrive (the SMD
+ * interrupt is off): every such request sat out the 5 s ack timeout, 10 s
+ * per suspend/resume cycle for the two votes. Mark the device as being on
+ * the awake path instead, the RPM domains have GENPD_FLAG_ACTIVE_WAKEUP, so
+ * that genpd keeps its hands off:
+ * - the CX vote is on the active-only domain: the RPM drops it by itself
+ *   when this processor sleeps and has it back when it wakes, as with the
+ *   vendor's Krait votes;
+ * - the GFX vote is in both sets: it is taken back while interrupts still
+ *   work, after the GPU has been suspended (late), and restored before the
+ *   GPU resumes (early).
+ */
+static int ef60_gx_vote_suspend(struct device *dev)
+{
+	device_set_awake_path(dev);
+	return 0;
+}
+
+static int ef60_gx_vote_suspend_late(struct device *dev)
+{
+	unsigned long gx_level = (unsigned long)dev_get_drvdata(dev);
+
+	return gx_level ? dev_pm_genpd_set_performance_state(dev, 0) : 0;
+}
+
+static int ef60_gx_vote_resume_early(struct device *dev)
+{
+	unsigned long gx_level = (unsigned long)dev_get_drvdata(dev);
+
+	return gx_level ? dev_pm_genpd_set_performance_state(dev, gx_level) : 0;
+}
+
+static const struct dev_pm_ops ef60_gx_vote_pm_ops = {
+	.suspend = pm_sleep_ptr(ef60_gx_vote_suspend),
+	LATE_SYSTEM_SLEEP_PM_OPS(ef60_gx_vote_suspend_late,
+				 ef60_gx_vote_resume_early)
+};
+
 /* no of_match_table: bind by hand via driver_override */
 static struct platform_driver ef60_gx_vote_driver = {
 	.probe = ef60_gx_vote_probe,
 	.remove = ef60_gx_vote_remove,
 	.driver = {
 		.name = "ef60-gxv",	/* differs from the node name: no bind by name match */
+		.pm = pm_sleep_ptr(&ef60_gx_vote_pm_ops),
 	},
 };
 /*
