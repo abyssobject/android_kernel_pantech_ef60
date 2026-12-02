@@ -495,8 +495,6 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&usb_cable_default>;
 		wakeup-source;
-		/* never asleep with the cable in: see extcon-usb-gpio.c */
-		linux,awake-on-vbus;
 	};
 
 	i2c_smb: i2c-smb {
