@@ -33,9 +33,18 @@ struct cpuidle_qcom_spm_data {
 	struct spm_driver_data *spm;
 };
 
+/*
+ * What the secure world is told about the L2 when a core goes down. "On"
+ * everywhere, except for the last core of a "deep" system sleep that takes
+ * the L2 further down than retention.
+ */
+#define QCOM_SCM_CPU_PWR_DOWN_L2_GDHS	0x3
+
+static u32 qcom_pc_l2_flag = QCOM_SCM_CPU_PWR_DOWN_L2_ON;
+
 static int qcom_pm_collapse(unsigned long int unused)
 {
-	qcom_scm_cpu_power_down(QCOM_SCM_CPU_PWR_DOWN_L2_ON);
+	qcom_scm_cpu_power_down(READ_ONCE(qcom_pc_l2_flag));
 
 	/*
 	 * Returns here only if there was a pending interrupt and we did not
@@ -83,6 +92,18 @@ MODULE_PARM_DESC(offline_spc, "power collapse offline cores instead of WFI");
 
 static DEFINE_PER_CPU(struct spm_driver_data *, qcom_cpu_spm);
 static bool qcom_spm_in_deep;
+
+/*
+ * How far the L2 goes down in "deep" (the L2 SAW of MSM8974):
+ * 0  retention, what the SAW does by itself whenever all cores are down
+ * 1  GDHS (head switches off, vendor "l2_cache_gdhs": no RPM involved)
+ * Only reachable through deep, where one core is left and decides alone.
+ */
+static unsigned int deep_l2;
+module_param(deep_l2, uint, 0644);
+MODULE_PARM_DESC(deep_l2, "L2 mode in deep sleep: 0 retention, 1 GDHS");
+
+static struct spm_driver_data *qcom_l2_spm;
 
 extern void qcom_smp_set_die_wait(void (*wait)(unsigned int cpu));
 
@@ -133,7 +154,21 @@ static int qcom_spm_suspend_enter(suspend_state_t state)
 
 	ret = cpu_cluster_pm_enter();
 	if (!ret) {
+		bool gdhs = deep_l2 == 1 && qcom_l2_spm;
+
+		if (gdhs) {
+			/* the L2 data's "RET" slot is the GDHS sequence */
+			spm_set_low_power_mode(qcom_l2_spm, PM_SLEEP_MODE_RET);
+			WRITE_ONCE(qcom_pc_l2_flag, QCOM_SCM_CPU_PWR_DOWN_L2_GDHS);
+		}
+
 		qcom_cpu_spc(spm);
+
+		if (gdhs) {
+			WRITE_ONCE(qcom_pc_l2_flag, QCOM_SCM_CPU_PWR_DOWN_L2_ON);
+			spm_set_low_power_mode(qcom_l2_spm, PM_SLEEP_MODE_STBY);
+			pm_pr_dbg("qcom-spm: deep with L2 GDHS left\n");
+		}
 		cpu_cluster_pm_exit();
 	}
 	cpu_pm_exit();
@@ -239,8 +274,18 @@ static int spm_cpuidle_drv_probe(struct platform_device *pdev)
 
 #if defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_ARCH_QCOM)
 	qcom_smp_set_die_wait(qcom_spm_die_wait);
-	if (IS_ENABLED(CONFIG_SUSPEND) && per_cpu(qcom_cpu_spm, 0))
+	if (IS_ENABLED(CONFIG_SUSPEND) && per_cpu(qcom_cpu_spm, 0)) {
+		struct device_node *l2 = of_find_compatible_node(NULL, NULL,
+						"qcom,msm8974-saw2-v2.1-l2");
+		struct platform_device *l2_pdev = l2 ? of_find_device_by_node(l2) : NULL;
+
+		of_node_put(l2);
+		if (l2_pdev) {
+			qcom_l2_spm = dev_get_drvdata(&l2_pdev->dev);
+			put_device(&l2_pdev->dev);
+		}
 		suspend_set_ops(&qcom_spm_suspend_ops);
+	}
 #endif
 
 	return 0;
