@@ -206,6 +206,48 @@ static const struct spm_reg_data spm_reg_8974_8084_cpu  = {
 	.start_index[PM_SLEEP_MODE_SPC] = 3,
 };
 
+/*
+ * SPM register data for the L2 SAW of 8974 (0xf9012000).
+ *
+ * Nothing drove this SAW: the L2 cache and the shared Krait logic stayed
+ * fully on whatever the four cores did. The vendor kernel enables it at probe
+ * with the "retention" sequence at start address 0 (qcom,saw2-spm-ctl = 0x1,
+ * msm8974-v2-pm.dtsi; lpm_levels.c only selects another mode for the last
+ * core of a system-wide low power level). The hardware runs the sequence
+ * when all CPU SAWs are in a low power state; the TZ flag for a core's power
+ * collapse stays "L2 on" (0) with retention, which is what cpuidle-qcom-spm
+ * passes.
+ *
+ * Register values and sequences are the vendor's, bytes unchanged:
+ * retention at 0, GDHS at 5, power collapse (with the RPM) at 15. Only
+ * retention is selected here; the other two need the last-core coordination
+ * and, for power collapse, the MPM.
+ */
+static const u16 spm_reg_offset_v2_1_l2[SPM_REG_NR] = {
+	[SPM_REG_CFG]		= 0x08,
+	[SPM_REG_SPM_CTL]	= 0x30,
+	[SPM_REG_DLY]		= 0x34,
+	[SPM_REG_PMIC_DATA_0]	= 0x40,
+	[SPM_REG_PMIC_DATA_1]	= 0x44,
+	[SPM_REG_SEQ_ENTRY]	= 0x80,
+};
+
+static const struct spm_reg_data spm_reg_8974_l2 = {
+	.reg_offset = spm_reg_offset_v2_1_l2,
+	.spm_cfg = 0x14,
+	.spm_dly = 0x3C102800,
+	.pmic_data[0] = 0x02030080,
+	.pmic_data[1] = 0x00030000,
+	.seq = { 0x1F, 0x00, 0x03, 0x00, 0x0F,
+		0x00, 0x32, 0x42, 0x03, 0x44, 0x50, 0x02, 0x32, 0x50, 0x0F,
+		0x00, 0x10, 0x32, 0xB0, 0x11, 0x42, 0x07, 0x01, 0xB0, 0x12,
+		0x44, 0x50, 0x02, 0x32, 0x50, 0x0F },
+	.start_index[PM_SLEEP_MODE_STBY] = 0,	/* retention */
+	.start_index[PM_SLEEP_MODE_RET] = 5,	/* GDHS */
+	.start_index[PM_SLEEP_MODE_SPC] = 15,	/* power collapse */
+	.start_index[PM_SLEEP_MODE_PC] = 15,
+};
+
 /* SPM register data for 8226 */
 static const struct spm_reg_data spm_reg_8226_cpu  = {
 	.reg_offset = spm_reg_offset_v2_1,
@@ -489,6 +531,8 @@ static const struct of_device_id spm_match_table[] = {
 	  .data = &spm_reg_8939_cpu },
 	{ .compatible = "qcom,msm8974-saw2-v2.1-cpu",
 	  .data = &spm_reg_8974_8084_cpu },
+	{ .compatible = "qcom,msm8974-saw2-v2.1-l2",
+	  .data = &spm_reg_8974_l2 },
 	{ .compatible = "qcom,msm8976-gold-saw2-v2.3-l2",
 	  .data = &spm_reg_8976_gold_l2 },
 	{ .compatible = "qcom,msm8976-silver-saw2-v2.3-l2",
@@ -551,6 +595,11 @@ static int spm_dev_probe(struct platform_device *pdev)
 	/* Set up Standby as the default low power mode */
 	if (drv->reg_data->reg_offset[SPM_REG_SPM_CTL])
 		spm_set_low_power_mode(drv, PM_SLEEP_MODE_STBY);
+
+	if (drv->reg_data == &spm_reg_8974_l2)
+		dev_info(&pdev->dev, "L2 SAW on: retention when all cores sleep (ctl %#x, cfg %#x)\n",
+			 spm_register_read(drv, SPM_REG_SPM_CTL),
+			 spm_register_read(drv, SPM_REG_CFG));
 
 	if (IS_ENABLED(CONFIG_REGULATOR))
 		return spm_register_regulator(&pdev->dev, drv);
