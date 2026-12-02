@@ -43,12 +43,8 @@ struct cpuidle_qcom_spm_data {
  */
 #define QCOM_SCM_CPU_PWR_DOWN_L2_GDHS	0x3
 
-static u32 qcom_pc_l2_flag = QCOM_SCM_CPU_PWR_DOWN_L2_ON;
-
-static int qcom_pm_collapse(unsigned long int unused)
+static int qcom_pm_collapse(unsigned long int flag)
 {
-	u32 flag = READ_ONCE(qcom_pc_l2_flag);
-
 	/* the L2 loses its contents: nothing may be left in it but copies */
 	if (flag == QCOM_SCM_CPU_PWR_DOWN_L2_OFF)
 		flush_cache_all();
@@ -63,12 +59,12 @@ static int qcom_pm_collapse(unsigned long int unused)
 }
 
 static int qcom_cpu_collapse(struct spm_driver_data *drv,
-			     enum pm_sleep_mode mode)
+			     enum pm_sleep_mode mode, u32 flag)
 {
 	int ret;
 
 	spm_set_low_power_mode(drv, mode);
-	ret = cpu_suspend(0, qcom_pm_collapse);
+	ret = cpu_suspend(flag, qcom_pm_collapse);
 	/*
 	 * ARM common code executes WFI without calling into our driver and
 	 * if the SPM mode is not reset, then we may accidentally power down the
@@ -82,7 +78,8 @@ static int qcom_cpu_collapse(struct spm_driver_data *drv,
 
 static int qcom_cpu_spc(struct spm_driver_data *drv)
 {
-	return qcom_cpu_collapse(drv, PM_SLEEP_MODE_SPC);
+	return qcom_cpu_collapse(drv, PM_SLEEP_MODE_SPC,
+				 QCOM_SCM_CPU_PWR_DOWN_L2_ON);
 }
 
 static __cpuidle int spm_enter_idle_state(struct cpuidle_device *dev,
@@ -128,6 +125,7 @@ static unsigned int deep_wake_s = 20;
 module_param(deep_wake_s, uint, 0644);
 MODULE_PARM_DESC(deep_wake_s, "deep_l2=2: MPM timer wake-up after this many seconds (0 none)");
 
+
 static struct spm_driver_data *qcom_l2_spm;
 
 extern int qcom_mpm_enter_sleep(u64 wakeup);
@@ -140,6 +138,18 @@ static void qcom_spm_die_wait(unsigned int cpu)
 
 	if (!(offline_spc || READ_ONCE(qcom_spm_in_deep)) || !spm) {
 		wfi();
+		return;
+	}
+
+	/*
+	 * With the RPM in the game the offline cores take the "pc" sequence
+	 * as well, as the vendor's do (msm_pm_cpu_enter_lowpower()): a core
+	 * left in the standalone one never raises its part of the handshake.
+	 */
+	if (READ_ONCE(qcom_spm_in_deep) && READ_ONCE(deep_l2) == 2 &&
+	    IS_ENABLED(CONFIG_QCOM_MPM)) {
+		qcom_cpu_collapse(spm, PM_SLEEP_MODE_PC,
+				  QCOM_SCM_CPU_PWR_DOWN_L2_ON);
 		return;
 	}
 
@@ -196,23 +206,27 @@ static int qcom_spm_suspend_enter(suspend_state_t state)
 		}
 
 		if (rpm) {
+			u64 t0 = __arch_counter_get_cntpct();
+			int c;
+
 			spm_set_low_power_mode(qcom_l2_spm, PM_SLEEP_MODE_PC);
-			WRITE_ONCE(qcom_pc_l2_flag, QCOM_SCM_CPU_PWR_DOWN_L2_OFF);
-			qcom_cpu_collapse(spm, PM_SLEEP_MODE_PC);
-			WRITE_ONCE(qcom_pc_l2_flag, QCOM_SCM_CPU_PWR_DOWN_L2_ON);
+			c = qcom_cpu_collapse(spm, PM_SLEEP_MODE_PC,
+					      QCOM_SCM_CPU_PWR_DOWN_L2_OFF);
 			spm_set_low_power_mode(qcom_l2_spm, PM_SLEEP_MODE_STBY);
-			pr_info("qcom-spm: deep with L2 off and RPM notify left\n");
+			pr_info("qcom-spm: deep with L2 off and RPM notify left: %s after %llu ms\n",
+				c ? "not collapsed" : "collapsed",
+				div_u64(__arch_counter_get_cntpct() - t0,
+					arch_timer_get_rate() / 1000));
 		} else if (gdhs) {
 			/* the L2 data's "RET" slot is the GDHS sequence */
 			spm_set_low_power_mode(qcom_l2_spm, PM_SLEEP_MODE_RET);
-			WRITE_ONCE(qcom_pc_l2_flag, QCOM_SCM_CPU_PWR_DOWN_L2_GDHS);
+			qcom_cpu_collapse(spm, PM_SLEEP_MODE_SPC,
+					  QCOM_SCM_CPU_PWR_DOWN_L2_GDHS);
+		} else {
+			qcom_cpu_spc(spm);
 		}
 
-		if (!rpm)
-			qcom_cpu_spc(spm);
-
 		if (gdhs) {
-			WRITE_ONCE(qcom_pc_l2_flag, QCOM_SCM_CPU_PWR_DOWN_L2_ON);
 			spm_set_low_power_mode(qcom_l2_spm, PM_SLEEP_MODE_STBY);
 			pm_pr_dbg("qcom-spm: deep with L2 GDHS left\n");
 		}
