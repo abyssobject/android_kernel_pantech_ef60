@@ -1040,14 +1040,20 @@
 	adp-disable;
 
 	/*
-	 * Notice a cable that is plugged in while the phone sleeps: the PHY's
-	 * VBUS comparators stay on in low power mode, the controller interrupt
-	 * wakes the system, and as a second line the system wakes once a
-	 * minute to re-read the session-valid bit (ci_hdrc_msm_enter_lpm()).
-	 * Without this the phone stayed invisible to the PC, and did not start
-	 * charging, until something else woke it (2026-12-01: twice the owner
-	 * had to reboot it after re-plugging).
+	 * VBUS: the charger's SYSOK pin (usb_cable), as on stock, where the
+	 * charger driver tells msm_otg about the cable. The PHY's own
+	 * session-valid comparator cannot do it: when the cable goes, the
+	 * controller stops and powers the PHY off (phy_power_off()), and a
+	 * powered-off PHY never reports the cable coming back. 2026-12-02: the
+	 * cable was pulled and plugged in again 100 minutes later; the phone
+	 * woke up, started charging, read "no VBUS session" on that resume and
+	 * on the following ones, and stayed invisible to the PC until it was
+	 * restarted. (The PM8941 USB_IN detection of the SoC .dtsi boards
+	 * reads 0 here whatever the cable does: the SMB349 sits in between.)
 	 */
+	extcon = <&usb_cable>;
+
+	/* the controller interrupt may end a system sleep (bus resume, reset) */
 	wakeup-source;
 
 	/*
@@ -1065,6 +1071,9 @@
 
 	v1p8-supply = <&pm8941_l6>;
 	v3p3-supply = <&pm8941_l24>;
+
+	/* session valid is set from the cable pin (VBUSVLDEXT), see &usb */
+	extcon = <&usb_cable>;
 
 	qcom,init-seq = /bits/ 8 <0x1 0x64>;
 };

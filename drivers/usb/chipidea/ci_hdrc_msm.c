@@ -119,7 +119,14 @@ static void ci_hdrc_msm_enter_lpm(struct ci_hdrc *ci, bool enable)
 {
 	struct ci_hdrc_msm *msm_ci = dev_get_drvdata(ci->dev->parent);
 	bool lpm = !!hw_read(ci, OP_PORTSC, PORTSC_PHCD(0));
-	bool wake = msm_ci->lpm_wakeup && !msm_ci->hsic && ci->ulpi_ops.write;
+	/*
+	 * Boards that get VBUS from an extcon (charger pin) are told about the
+	 * cable by that device, which wakes the system itself: the PHY's
+	 * comparators are switched off there (phy-qcom-usb-hs), and neither the
+	 * asynchronous interrupt nor the once-a-minute alarm has anything to do.
+	 */
+	bool poll = msm_ci->lpm_wakeup && IS_ERR(ci->platdata->vbus_extcon.edev);
+	bool wake = poll && !msm_ci->hsic && ci->ulpi_ops.write;
 
 	if (enable) {
 		if (lpm)
@@ -139,7 +146,7 @@ static void ci_hdrc_msm_enter_lpm(struct ci_hdrc *ci, bool enable)
 			enable_irq_wake(msm_ci->async_irq);
 			enable_irq(msm_ci->async_irq);
 		}
-		if (msm_ci->lpm_wakeup)
+		if (poll)
 			alarm_start_timer(&msm_ci->vbus_poll_alarm,
 					  ktime_set(CI_HDRC_MSM_VBUS_POLL_S, 0), true);
 	} else {

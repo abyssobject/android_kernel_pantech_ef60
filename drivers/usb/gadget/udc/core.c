@@ -1229,60 +1229,6 @@ void usb_gadget_host_present(struct usb_gadget *gadget)
 }
 EXPORT_SYMBOL_GPL(usb_gadget_host_present);
 
-/*
- * ef60: what the charger's SYSOK pin says about the cable (extcon-usb-gpio), as a second
- * opinion to the PHY's session-valid comparator.
- *
- * 2026-12-02 22:57: the cable was plugged into the sleeping phone (it had been pulled at
- * 21:17). The system woke up - healthd reported USB charging 10 ms later - and was asleep
- * again after 0.1 s, twice; the controller found no VBUS session on those resumes, nor on
- * the one twelve minutes later when the owner pressed the power key, and the phone stayed
- * invisible to the PC until it was rebooted. The asynchronous PHY interrupt did not fire
- * either.
- *
- * So: stay awake for a few seconds when the pin reports a cable, and when the controller
- * has still not seen a VBUS session 1.5 s later, say so and attach the gadget on the pin's
- * word. A gadget attached that way is detached when the pin reports the cable gone.
- */
-static bool ef60_cable_present;
-static bool ef60_cable_forced;
-
-static void ef60_cable_check(struct work_struct *work)
-{
-	struct usb_gadget *g = READ_ONCE(ef60_gadget);
-
-	if (!g)
-		return;
-	if (READ_ONCE(ef60_cable_present)) {
-		if (g->state == USB_STATE_NOTATTACHED) {
-			dev_warn(&g->dev,
-				 "ef60: cable in (SYSOK) for 1.5 s, no VBUS session at the controller - attaching\n");
-			ef60_cable_forced = true;
-			__pm_wakeup_event(ef60_usb_ws, 5 * MSEC_PER_SEC);
-			usb_gadget_vbus_connect(g);
-		}
-	} else if (ef60_cable_forced) {
-		ef60_cable_forced = false;
-		if (g->state != USB_STATE_NOTATTACHED) {
-			dev_warn(&g->dev, "ef60: cable out (SYSOK), detaching\n");
-			usb_gadget_vbus_disconnect(g);
-		}
-	}
-}
-static DECLARE_DELAYED_WORK(ef60_cable_work, ef60_cable_check);
-
-void usb_gadget_cable_hint(bool present)
-{
-	if (!ef60_usb_ws)
-		return;
-	WRITE_ONCE(ef60_cable_present, present);
-	pr_info("ef60 usb: cable %s (charger SYSOK)\n", present ? "in" : "out");
-	if (present)
-		__pm_wakeup_event(ef60_usb_ws, 5 * MSEC_PER_SEC);
-	mod_delayed_work(system_wq, &ef60_cable_work, msecs_to_jiffies(present ? 1500 : 500));
-}
-EXPORT_SYMBOL_GPL(usb_gadget_cable_hint);
-
 static int __init ef60_usb_ws_init(void)
 {
 	if (of_machine_is_compatible("pantech,ef60")) {

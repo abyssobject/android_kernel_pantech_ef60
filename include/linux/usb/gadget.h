@@ -982,11 +982,6 @@ extern int usb_gadget_ep_match_desc(struct usb_gadget *gadget,
 extern void usb_udc_vbus_handler(struct usb_gadget *gadget, bool status);
 extern void usb_gadget_expect_host(struct usb_gadget *gadget);
 extern void usb_gadget_host_present(struct usb_gadget *gadget);
-#if IS_ENABLED(CONFIG_USB_GADGET)
-extern void usb_gadget_cable_hint(bool present);
-#else
-static inline void usb_gadget_cable_hint(bool present) { }
-#endif
 
 /*-------------------------------------------------------------------------*/
 
