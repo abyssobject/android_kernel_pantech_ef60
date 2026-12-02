@@ -44,6 +44,7 @@
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <linux/spmi.h>
+#include <linux/syscore_ops.h>
 #include <linux/thermal.h>
 #include <linux/workqueue.h>
 
@@ -728,6 +729,69 @@ static int __init ef60_krait_cpufreq_init(void)
 }
 
 /*
+ * System sleep with the cores off ("deep"): the vendor takes the CPU and L2
+ * clocks off their HFPLLs first (msm_pm_power_collapse() -> ramp_down_last_cpu:
+ * the primary mux goes to its safe parent, the secondary mux on the 300 MHz
+ * aux source, and the unused HFPLL is switched off) and brings them back on
+ * the way out. Same here, with the steps ef60_set_khz() already uses while it
+ * reprograms an HFPLL. Runs as a syscore operation: one core left, interrupts
+ * off; s2idle does not come through here and keeps its clocks.
+ */
+static unsigned int park_khz[NR_KRAIT], park_l2_khz;
+
+static void ef60_park(int cpu)
+{
+	void __iomem *base = cpu < 0 ? hfpll_l2 : hfpll[cpu];
+	unsigned long flags;
+
+	spin_lock_irqsave(&ef60_lock, flags);
+	ef60_mux_set(cpu, SEC_SHIFT, SEC_SEL_AUX);
+	ef60_mux_set(cpu, PRI_SHIFT, PRI_SEL_SEC);
+	writel_relaxed(0, base + HFPLL_MODE);
+	mb();
+	if (cpu < 0)
+		l2_cur_khz = AUX_KHZ;
+	else
+		cur_khz[cpu] = AUX_KHZ;
+	spin_unlock_irqrestore(&ef60_lock, flags);
+}
+
+static int ef60_syscore_suspend(void *data)
+{
+	int i;
+
+	for (i = 0; i < NR_KRAIT; i++) {
+		park_khz[i] = cur_khz[i];
+		if (park_khz[i] > AUX_KHZ)
+			ef60_park(i);
+	}
+	park_l2_khz = l2_cur_khz;
+	if (park_l2_khz > AUX_KHZ)
+		ef60_park(-1);
+	return 0;
+}
+
+static void ef60_syscore_resume(void *data)
+{
+	int i;
+
+	if (park_l2_khz > AUX_KHZ)
+		ef60_set_khz(-1, park_l2_khz);
+	for (i = 0; i < NR_KRAIT; i++)
+		if (park_khz[i] > AUX_KHZ)
+			ef60_set_khz(i, park_khz[i]);
+}
+
+static const struct syscore_ops ef60_syscore_ops = {
+	.suspend = ef60_syscore_suspend,
+	.resume = ef60_syscore_resume,
+};
+
+static struct syscore ef60_syscore = {
+	.ops = &ef60_syscore_ops,
+};
+
+/*
  * Registered late (start_ms) so that the CX corner vote of ef60_gx_vote is
  * already in place: the HFPLLs need CX at NORMAL above 998.4 MHz.
  */
@@ -794,6 +858,7 @@ static void ef60_register(struct work_struct *work)
 		pr_err("cpufreq_register_driver: %d\n", ret);
 		return;
 	}
+	register_syscore(&ef60_syscore);
 	schedule_delayed_work(&ef60_therm_work, msecs_to_jiffies(THERM_POLL_MS));
 }
 late_initcall(ef60_krait_cpufreq_init);
