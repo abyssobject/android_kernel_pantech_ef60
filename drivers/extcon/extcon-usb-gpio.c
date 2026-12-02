@@ -16,6 +16,7 @@
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/slab.h>
+#include <linux/usb/gadget.h>
 #include <linux/workqueue.h>
 #include <linux/pinctrl/consumer.h>
 
@@ -31,6 +32,7 @@ struct usb_extcon_info {
 	int vbus_irq;
 
 	unsigned long debounce_jiffies;
+	int last_vbus;
 	struct delayed_work wq_detcable;
 };
 
@@ -81,6 +83,12 @@ static void usb_extcon_detect_cable(struct work_struct *work)
 	} else {
 		if (vbus)
 			extcon_set_state_sync(info->edev, EXTCON_USB, true);
+	}
+
+	/* tell the gadget core when the cable came or went (see usb_gadget_cable_hint()) */
+	if (info->vbus_gpiod && info->last_vbus != !!vbus) {
+		info->last_vbus = !!vbus;
+		usb_gadget_cable_hint(vbus);
 	}
 }
 
@@ -146,6 +154,7 @@ static int usb_extcon_probe(struct platform_device *pdev)
 	if (ret < 0)
 		info->debounce_jiffies = msecs_to_jiffies(USB_GPIO_DEBOUNCE_MS);
 
+	info->last_vbus = -1;
 	INIT_DELAYED_WORK(&info->wq_detcable, usb_extcon_detect_cable);
 
 	if (info->id_gpiod) {
