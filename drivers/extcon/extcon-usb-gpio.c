@@ -14,6 +14,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <linux/pinctrl/consumer.h>
@@ -185,6 +186,12 @@ static int usb_extcon_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, info);
 	device_set_wakeup_capable(&pdev->dev, true);
+	/*
+	 * "wakeup-source": a cable plugged in or pulled ends the system sleep
+	 * without user space having to switch that on in sysfs first.
+	 */
+	if (device_property_read_bool(dev, "wakeup-source"))
+		device_wakeup_enable(&pdev->dev);
 
 	/* Perform initial detection */
 	usb_extcon_detect_cable(&info->wq_detcable.work);

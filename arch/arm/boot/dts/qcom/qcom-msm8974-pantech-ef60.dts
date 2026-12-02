@@ -454,9 +454,38 @@
 		drive-strength = <2>;
 		bias-pull-up;
 	};
+
+	/* vendor gpiomux sc_sysok: input, no pull, 2 mA */
+	usb_cable_default: usb-cable-default-state {
+		pins = "gpio5";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
 };
 
 / {
+	/*
+	 * Cable detection as the vendor kernel has it: the SYSOK output of
+	 * the external charger (SMB349/347) on GPIO 5, low while USB power is
+	 * present (qpnp-charger.c, SC_SYSOK: both edges, a wakeup interrupt;
+	 * the PM8941's own USB-in interrupt is switched off there). Nothing
+	 * else tells a sleeping phone that a cable was plugged in: the PHY's
+	 * comparators did not (2026-12-02: plugged into the PC at 10:28 after
+	 * a morning without cable, the phone was not seen for an hour).
+	 *
+	 * Used as the wakeup only: every system resume re-reads the PHY's
+	 * session-valid bit and attaches the gadget (ci_resume()). The
+	 * controller does not take its VBUS state from here.
+	 */
+	usb_cable: usb-cable {
+		compatible = "linux,extcon-usb-gpio";
+		vbus-gpios = <&tlmm 5 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&usb_cable_default>;
+		wakeup-source;
+	};
+
 	i2c_smb: i2c-smb {
 		compatible = "i2c-gpio";
 		sda-gpios = <&tlmm 83 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
