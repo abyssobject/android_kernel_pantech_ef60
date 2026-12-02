@@ -56,6 +56,8 @@ enum vfe_line_id {
 	VFE_LINE_NUM_MAX = 4
 };
 
+#define VFE_TRACE_LEN 40
+
 struct vfe_output {
 	u8 wm_num;
 	u8 wm_idx[3];
@@ -70,6 +72,18 @@ struct vfe_output {
 		struct {
 			int active_buf;
 			int wait_sof;
+			/* a frame drop period was written and no reg update seen since */
+			int drop_unlatched;
+			unsigned int drop_kept;
+			/*
+			 * The last events of the output, reported when it is
+			 * disabled without having delivered a frame for a while.
+			 */
+			u64 last_done_ns;
+			unsigned int trace_n;
+			char trace_ev[VFE_TRACE_LEN];
+			u8 trace_state[VFE_TRACE_LEN];
+			u16 trace_ms[VFE_TRACE_LEN];
 		} gen1;
 		struct {
 			int active_num;

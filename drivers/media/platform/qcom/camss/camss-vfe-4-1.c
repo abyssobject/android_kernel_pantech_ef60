@@ -327,6 +327,12 @@ static void vfe_wm_line_based(struct vfe_device *vfe, u32 wm,
 	}
 }
 
+static bool vfe_reg_update_pending(struct vfe_device *vfe, enum vfe_line_id line_id)
+{
+	return readl_relaxed(vfe->base + VFE_0_IRQ_STATUS_0) &
+	       VFE_0_IRQ_STATUS_0_line_n_REG_UPDATE(line_id);
+}
+
 static void vfe_wm_set_framedrop_period(struct vfe_device *vfe, u8 wm, u8 per)
 {
 	u32 reg;
@@ -999,6 +1005,7 @@ static const struct vfe_hw_ops_gen1 vfe_ops_gen1_4_1 = {
 	.wm_line_based = vfe_wm_line_based,
 	.wm_set_framedrop_pattern = vfe_wm_set_framedrop_pattern,
 	.wm_set_framedrop_period = vfe_wm_set_framedrop_period,
+	.reg_update_pending = vfe_reg_update_pending,
 	.wm_set_ping_addr = vfe_wm_set_ping_addr,
 	.wm_set_pong_addr = vfe_wm_set_pong_addr,
 	.wm_set_subsample = vfe_wm_set_subsample,

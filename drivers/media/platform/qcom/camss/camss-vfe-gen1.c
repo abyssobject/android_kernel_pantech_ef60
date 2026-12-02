@@ -82,6 +82,47 @@ int vfe_gen1_halt(struct vfe_device *vfe)
 	return 0;
 }
 
+/* D: frame done, L: done without a next buffer, R: reg update, S: start of frame, Q: buffer queued */
+static void vfe_trace(struct vfe_output *output, char ev)
+{
+	unsigned int i = output->gen1.trace_n++ % VFE_TRACE_LEN;
+
+	output->gen1.trace_ev[i] = ev;
+	output->gen1.trace_state[i] = output->state;
+	output->gen1.trace_ms[i] = (u16)ktime_to_ms(ktime_get());
+}
+
+/* An output that is disabled long after its last frame: what happened last. */
+static void vfe_report_stall(struct vfe_device *vfe, struct vfe_output *output)
+{
+	u64 idle_ms = div_u64(ktime_get_ns() - output->gen1.last_done_ns, NSEC_PER_MSEC);
+	unsigned int n = min_t(unsigned int, output->gen1.trace_n, VFE_TRACE_LEN);
+	struct camss_buffer *buf;
+	unsigned int pending = 0;
+	char text[VFE_TRACE_LEN * 10 + 1];
+	unsigned int i;
+	int len = 0;
+
+	if (!output->gen1.last_done_ns || idle_ms < 300)
+		return;
+
+	list_for_each_entry(buf, &output->pending_bufs, queue)
+		pending++;
+	for (i = 0; i < n; i++) {
+		unsigned int j = (output->gen1.trace_n - n + i) % VFE_TRACE_LEN;
+
+		len += scnprintf(text + len, sizeof(text) - len, "%c%u@%u ",
+				 output->gen1.trace_ev[j], output->gen1.trace_state[j],
+				 output->gen1.trace_ms[j]);
+	}
+	dev_warn(vfe->camss->dev,
+		 "VFE output without a frame for %llu ms: state %d, buffers %d/%d, last %d, pending %u, active %d, frames %u, events %u\n",
+		 idle_ms, output->state, !!output->buf[0], !!output->buf[1],
+		 !!output->last_buffer, pending, output->gen1.active_buf,
+		 output->sequence, output->gen1.trace_n);
+	dev_warn(vfe->camss->dev, "VFE events (event state@ms): %s\n", text);
+}
+
 static int vfe_disable_output(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
@@ -93,6 +134,11 @@ static int vfe_disable_output(struct vfe_line *line)
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 
+	vfe_report_stall(vfe, output);
+	if (output->gen1.drop_kept)
+		dev_dbg(vfe->camss->dev,
+			"VFE: %u frames, frame drop period kept %u times (two updates before one reg update)\n",
+			 output->sequence, output->gen1.drop_kept);
 	output->gen1.wait_sof = 1;
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
@@ -204,9 +250,25 @@ static void vfe_output_frame_drop(struct vfe_device *vfe,
 	u8 drop_period;
 	unsigned int i;
 
-	/* We need to toggle update period to be valid on next frame */
-	output->drop_update_idx++;
-	output->drop_update_idx %= VFE_FRAME_DROP_UPDATES;
+	/*
+	 * We need to toggle update period to be valid on next frame: the pattern
+	 * starts again only when the period the hardware takes over differs from
+	 * the one it is using. So the period is toggled once per reg update: two
+	 * frame done interrupts handled between the same two frame starts (the
+	 * first of them late) toggled it twice, back to the value in use; the
+	 * pattern (the next two frames) then ran out and the output delivered
+	 * nothing more for the rest of the period, up to a second.
+	 */
+	if (output->gen1.drop_unlatched && vfe->ops_gen1->reg_update_pending &&
+	    vfe->ops_gen1->reg_update_pending(vfe, container_of(output, struct vfe_line, output)->id))
+		output->gen1.drop_unlatched = 0;	/* taken over, interrupt not handled yet */
+	if (!output->gen1.drop_unlatched) {
+		output->drop_update_idx++;
+		output->drop_update_idx %= VFE_FRAME_DROP_UPDATES;
+	} else {
+		output->gen1.drop_kept++;
+	}
+	output->gen1.drop_unlatched = 1;
 	drop_period = VFE_FRAME_DROP_VAL + output->drop_update_idx;
 
 	for (i = 0; i < output->wm_num; i++) {
@@ -281,6 +343,8 @@ static int vfe_enable_output(struct vfe_line *line)
 	}
 
 	output->sequence = 0;
+	output->gen1.trace_n = 0;
+	output->gen1.last_done_ns = ktime_get_ns();
 	output->gen1.wait_sof = 0;
 	output->wait_reg_update = 0;
 	reinit_completion(&output->sof);
@@ -372,6 +436,8 @@ static int vfe_get_output(struct vfe_line *line)
 	}
 
 	output->drop_update_idx = 0;
+	output->gen1.drop_unlatched = 0;
+	output->gen1.drop_kept = 0;
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
@@ -585,6 +651,7 @@ static void vfe_isr_sof(struct vfe_device *vfe, enum vfe_line_id line_id)
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	output = &vfe->line[line_id].output;
+	vfe_trace(output, 'S');
 	if (output->gen1.wait_sof) {
 		output->gen1.wait_sof = 0;
 		complete(&output->sof);
@@ -607,6 +674,8 @@ static void vfe_isr_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 	vfe->res->hw_ops->reg_update_clear(vfe, line_id);
 
 	output = &line->output;
+	output->gen1.drop_unlatched = 0;
+	vfe_trace(output, 'R');
 
 	if (output->wait_reg_update) {
 		output->wait_reg_update = 0;
@@ -702,9 +771,11 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 
 	ready_buf->vb.vb2_buf.timestamp = ts;
 	ready_buf->vb.sequence = output->sequence++;
+	output->gen1.last_done_ns = ts;
 
 	/* Get next buffer */
 	output->buf[!active_index] = vfe_buf_get_pending(output);
+	vfe_trace(output, output->buf[!active_index] ? 'D' : 'L');
 	if (!output->buf[!active_index]) {
 		/* No next buffer - set same address */
 		new_addr = ready_buf->addr;
@@ -755,6 +826,7 @@ static int vfe_queue_buffer(struct camss_video *vid, struct camss_buffer *buf)
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 
+	vfe_trace(output, 'Q');
 	vfe_buf_update_wm_on_new(vfe, output, buf, line);
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);

@@ -50,6 +50,8 @@ struct vfe_hw_ops_gen1 {
 	void (*wm_set_ub_cfg)(struct vfe_device *vfe, u8 wm, u16 offset, u16 depth);
 	void (*wm_set_subsample)(struct vfe_device *vfe, u8 wm);
 	void (*wm_set_framedrop_period)(struct vfe_device *vfe, u8 wm, u8 per);
+	/* optional: a reg update of the line has happened and its interrupt is not handled yet */
+	bool (*reg_update_pending)(struct vfe_device *vfe, enum vfe_line_id line_id);
 	void (*wm_set_framedrop_pattern)(struct vfe_device *vfe, u8 wm, u32 pattern);
 	void (*wm_set_ping_addr)(struct vfe_device *vfe, u8 wm, u32 addr);
 	void (*wm_set_pong_addr)(struct vfe_device *vfe, u8 wm, u32 addr);
