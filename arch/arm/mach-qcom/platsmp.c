@@ -44,10 +44,37 @@
 
 extern void secondary_startup_arm(void);
 
+/*
+ * A core that was taken offline waits here until it is asked to boot again.
+ * WFI alone is no such wait: it returns at once when any interrupt is pending
+ * for the core, and the generic code then re-enters secondary_start_kernel()
+ * although nobody asked for the core - it could not be brought online again
+ * afterwards ("CPU1: failed to come online", ef60 2026-12-03).
+ */
+static DEFINE_PER_CPU(int, qcom_boot_requested);
+static DEFINE_PER_CPU(unsigned int, qcom_die_rounds);
+
+static void qcom_secondary_init(unsigned int cpu)
+{
+	unsigned int rounds = per_cpu(qcom_die_rounds, cpu);
+
+	WRITE_ONCE(per_cpu(qcom_boot_requested, cpu), 0);
+	per_cpu(qcom_die_rounds, cpu) = 0;
+	if (rounds)
+		pr_debug("CPU%u: back after %u rounds in the offline wait\n",
+			cpu, rounds);
+}
+
 #ifdef CONFIG_HOTPLUG_CPU
 static void qcom_cpu_die(unsigned int cpu)
 {
-	wfi();
+	/* the IPI that qcom_boot_secondary() sends is what ends the WFI */
+	arch_dead_cpu_enable_wakeup_ipi();
+
+	while (!READ_ONCE(per_cpu(qcom_boot_requested, cpu))) {
+		per_cpu(qcom_die_rounds, cpu)++;
+		wfi();
+	}
 }
 #endif
 
@@ -323,6 +350,9 @@ static int qcom_boot_secondary(unsigned int cpu, int (*func)(unsigned int))
 			per_cpu(cold_boot_done, cpu) = true;
 	}
 
+	WRITE_ONCE(per_cpu(qcom_boot_requested, cpu), 1);
+	smp_wmb();
+
 	/*
 	 * Send the secondary CPU a soft interrupt, thereby causing
 	 * the boot monitor to read the system wide flags register,
@@ -399,6 +429,7 @@ CPU_METHOD_OF_DECLARE(qcom_smp_kpssv1, "qcom,kpss-acc-v1", &qcom_smp_kpssv1_ops)
 static const struct smp_operations qcom_smp_kpssv2_ops __initconst = {
 	.smp_prepare_cpus	= qcom_smp_prepare_cpus,
 	.smp_boot_secondary	= kpssv2_boot_secondary,
+	.smp_secondary_init	= qcom_secondary_init,
 #ifdef CONFIG_HOTPLUG_CPU
 	.cpu_die		= qcom_cpu_die,
 #endif

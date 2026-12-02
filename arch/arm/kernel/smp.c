@@ -247,6 +247,17 @@ static void ipi_teardown(int cpu)
 }
 
 /*
+ * For platforms whose offline cores wait in WFI for arch_send_wakeup_ipi_mask():
+ * ipi_teardown() has disabled every IPI of the core, the wake-up one included,
+ * so that wait would never end. Called by the dying core itself.
+ */
+void arch_dead_cpu_enable_wakeup_ipi(void)
+{
+	if (ipi_irq_base)
+		enable_percpu_irq(ipi_irq_base + IPI_WAKEUP, 0);
+}
+
+/*
  * __cpu_disable runs on the processor to be shutdown.
  */
 int __cpu_disable(void)

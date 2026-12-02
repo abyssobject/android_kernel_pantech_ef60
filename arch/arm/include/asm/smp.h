@@ -69,6 +69,7 @@ static inline void __cpu_die(unsigned int cpu) { }
 extern void arch_send_call_function_single_ipi(int cpu);
 extern void arch_send_call_function_ipi_mask(const struct cpumask *mask);
 extern void arch_send_wakeup_ipi_mask(const struct cpumask *mask);
+extern void arch_dead_cpu_enable_wakeup_ipi(void);
 
 extern int register_ipi_completion(struct completion *completion, int cpu);
 
