@@ -18,6 +18,7 @@
 #include <linux/cpu_pm.h>
 #include <linux/module.h>
 #include <linux/percpu.h>
+#include <linux/suspend.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <soc/qcom/spm.h>
 
@@ -81,6 +82,7 @@ module_param(offline_spc, bool, 0644);
 MODULE_PARM_DESC(offline_spc, "power collapse offline cores instead of WFI");
 
 static DEFINE_PER_CPU(struct spm_driver_data *, qcom_cpu_spm);
+static bool qcom_spm_in_deep;
 
 extern void qcom_smp_set_die_wait(void (*wait)(unsigned int cpu));
 
@@ -88,13 +90,68 @@ static void qcom_spm_die_wait(unsigned int cpu)
 {
 	struct spm_driver_data *spm = per_cpu(qcom_cpu_spm, cpu);
 
-	if (!offline_spc || !spm) {
+	if (!(offline_spc || READ_ONCE(qcom_spm_in_deep)) || !spm) {
 		wfi();
 		return;
 	}
 
 	qcom_cpu_spc(spm);
 }
+
+/*
+ * "deep" system sleep (mem_sleep): the vendor's model. The secondary cores
+ * are offline and power collapsed, the boot core goes down last, with the
+ * interrupt controller's wake-up enabled interrupts as the way back.
+ *
+ * This first step ends where s2idle ends as far as the SoC goes (standalone
+ * power collapse of the core, L2 in retention, no RPM sleep set), but it has
+ * the single entry point the RPM assisted modes need. s2idle stays the
+ * default; "deep" must be chosen in /sys/power/mem_sleep.
+ */
+static int qcom_spm_suspend_begin(suspend_state_t state)
+{
+	WRITE_ONCE(qcom_spm_in_deep, state == PM_SUSPEND_MEM);
+	return 0;
+}
+
+static void qcom_spm_suspend_end(void)
+{
+	WRITE_ONCE(qcom_spm_in_deep, false);
+}
+
+static int qcom_spm_suspend_enter(suspend_state_t state)
+{
+	struct spm_driver_data *spm = per_cpu(qcom_cpu_spm, smp_processor_id());
+	int ret;
+
+	if (!spm)
+		return -ENODEV;
+
+	ret = cpu_pm_enter();
+	if (ret)
+		return ret;
+
+	ret = cpu_cluster_pm_enter();
+	if (!ret) {
+		qcom_cpu_spc(spm);
+		cpu_cluster_pm_exit();
+	}
+	cpu_pm_exit();
+
+	return ret;
+}
+
+static int qcom_spm_suspend_valid(suspend_state_t state)
+{
+	return state == PM_SUSPEND_MEM;
+}
+
+static const struct platform_suspend_ops qcom_spm_suspend_ops = {
+	.valid = qcom_spm_suspend_valid,
+	.begin = qcom_spm_suspend_begin,
+	.enter = qcom_spm_suspend_enter,
+	.end = qcom_spm_suspend_end,
+};
 #endif
 
 static struct cpuidle_driver qcom_spm_idle_driver = {
@@ -182,6 +239,8 @@ static int spm_cpuidle_drv_probe(struct platform_device *pdev)
 
 #if defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_ARCH_QCOM)
 	qcom_smp_set_die_wait(qcom_spm_die_wait);
+	if (IS_ENABLED(CONFIG_SUSPEND) && per_cpu(qcom_cpu_spm, 0))
+		suspend_set_ops(&qcom_spm_suspend_ops);
 #endif
 
 	return 0;

@@ -358,12 +358,34 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * For suspend experiments: with suspend_bite=N the watchdog is not stopped
+ * for the system sleep but left running with a bite N seconds away, so that a
+ * sleep that cannot be left ends in a reset instead of a dead device. The
+ * sleep itself must then be shorter than N seconds (alarm). 0: stopped over
+ * the sleep, as always.
+ */
+static unsigned int suspend_bite;
+module_param(suspend_bite, uint, 0644);
+MODULE_PARM_DESC(suspend_bite, "keep the watchdog running in suspend, bite after this many seconds (0: stop it)");
+
 static int __maybe_unused qcom_wdt_suspend(struct device *dev)
 {
 	struct qcom_wdt *wdt = dev_get_drvdata(dev);
 
-	if (watchdog_active(&wdt->wdd))
-		qcom_wdt_stop(&wdt->wdd);
+	if (!watchdog_active(&wdt->wdd))
+		return 0;
+
+	if (suspend_bite) {
+		writel(0, wdt_addr(wdt, WDT_EN));
+		writel(1, wdt_addr(wdt, WDT_RST));
+		writel(suspend_bite * wdt->rate, wdt_addr(wdt, WDT_BARK_TIME));
+		writel(suspend_bite * wdt->rate, wdt_addr(wdt, WDT_BITE_TIME));
+		writel(QCOM_WDT_ENABLE, wdt_addr(wdt, WDT_EN));
+		return 0;
+	}
+
+	qcom_wdt_stop(&wdt->wdd);
 
 	return 0;
 }
