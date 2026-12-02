@@ -393,19 +393,31 @@ static int venus_msm8974_dma_init(struct venus_core *core)
 	struct device *dev = core->dev;
 	const u64 base = core->res->cp_size;
 	const u64 size = (u64)core->res->dma_mask + 1 - base;
-	struct dma_iommu_mapping *mapping;
+	struct dma_iommu_mapping *mapping = dev->archdata.mapping;
 	int ret;
 
-	if (dev->archdata.mapping)
+	/*
+	 * The mapping the architecture code set up carries two references,
+	 * its creator's and the attached device's, and that is what
+	 * arch_teardown_dma_ops() drops again when the device is unbound or
+	 * its probe fails. Give both back for the old mapping and keep both
+	 * for the new one: with only the device's reference left, the tear
+	 * down freed the mapping and then put it once more (refcount
+	 * underflow at every boot, when the first probe fails for want of
+	 * the firmware).
+	 */
+	if (mapping) {
 		arm_iommu_detach_device(dev);
+		arm_iommu_release_mapping(mapping);
+	}
 	mapping = arm_iommu_create_mapping(dev, base, size);
 	if (IS_ERR(mapping))
 		return PTR_ERR(mapping);
 	ret = arm_iommu_attach_device(dev, mapping);
-	/* on success the device holds its own reference */
-	arm_iommu_release_mapping(mapping);
-	if (ret)
+	if (ret) {
+		arm_iommu_release_mapping(mapping);
 		return ret;
+	}
 	dev_info(dev, "DMA window %#llx-%#llx (above the content-protected range)\n",
 		 base, base + size - 1);
 #endif
