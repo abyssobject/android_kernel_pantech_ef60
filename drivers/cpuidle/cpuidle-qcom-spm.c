@@ -16,9 +16,12 @@
 #include <linux/platform_device.h>
 #include <linux/cpuidle.h>
 #include <linux/cpu_pm.h>
+#include <linux/module.h>
+#include <linux/percpu.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <soc/qcom/spm.h>
 
+#include <asm/barrier.h>
 #include <asm/proc-fns.h>
 #include <asm/suspend.h>
 
@@ -65,6 +68,34 @@ static __cpuidle int spm_enter_idle_state(struct cpuidle_device *dev,
 
 	return CPU_PM_CPU_IDLE_ENTER_PARAM(qcom_cpu_spc, idx, data->spm);
 }
+
+#if defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_ARCH_QCOM)
+/*
+ * An offline core: standalone power collapse instead of WFI. The wake-up IPI
+ * of qcom_boot_secondary() ends it; the core comes back through cpu_resume
+ * and returns to qcom_cpu_die(), which hands it to secondary_start_kernel().
+ * Off by default (qcom_spm.offline_spc=1): the core only waits in WFI then.
+ */
+static bool offline_spc;
+module_param(offline_spc, bool, 0644);
+MODULE_PARM_DESC(offline_spc, "power collapse offline cores instead of WFI");
+
+static DEFINE_PER_CPU(struct spm_driver_data *, qcom_cpu_spm);
+
+extern void qcom_smp_set_die_wait(void (*wait)(unsigned int cpu));
+
+static void qcom_spm_die_wait(unsigned int cpu)
+{
+	struct spm_driver_data *spm = per_cpu(qcom_cpu_spm, cpu);
+
+	if (!offline_spc || !spm) {
+		wfi();
+		return;
+	}
+
+	qcom_cpu_spc(spm);
+}
+#endif
 
 static struct cpuidle_driver qcom_spm_idle_driver = {
 	.name = "qcom_spm",
@@ -116,6 +147,9 @@ static int spm_cpuidle_register(struct device *cpuidle_dev, int cpu)
 	if (!data->spm)
 		return -EINVAL;
 
+#if defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_ARCH_QCOM)
+	per_cpu(qcom_cpu_spm, cpu) = data->spm;
+#endif
 	data->cpuidle_driver = qcom_spm_idle_driver;
 	data->cpuidle_driver.cpumask = (struct cpumask *)cpumask_of(cpu);
 
@@ -145,6 +179,10 @@ static int spm_cpuidle_drv_probe(struct platform_device *pdev)
 				"Cannot register for CPU%d: %d\n", cpu, ret);
 		}
 	}
+
+#if defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_ARCH_QCOM)
+	qcom_smp_set_die_wait(qcom_spm_die_wait);
+#endif
 
 	return 0;
 }

@@ -66,14 +66,33 @@ static void qcom_secondary_init(unsigned int cpu)
 }
 
 #ifdef CONFIG_HOTPLUG_CPU
+/*
+ * How an offline core waits. WFI by default; the SPM cpuidle driver puts its
+ * power collapse here, so that an offline core is really off (and the L2 SAW
+ * and the RPM see it as such).
+ */
+static void (*qcom_cpu_die_wait)(unsigned int cpu);
+
+void qcom_smp_set_die_wait(void (*wait)(unsigned int cpu))
+{
+	WRITE_ONCE(qcom_cpu_die_wait, wait);
+}
+EXPORT_SYMBOL_GPL(qcom_smp_set_die_wait);
+
 static void qcom_cpu_die(unsigned int cpu)
 {
-	/* the IPI that qcom_boot_secondary() sends is what ends the WFI */
+	void (*wait)(unsigned int cpu);
+
+	/* the IPI that qcom_boot_secondary() sends is what ends the wait */
 	arch_dead_cpu_enable_wakeup_ipi();
 
 	while (!READ_ONCE(per_cpu(qcom_boot_requested, cpu))) {
 		per_cpu(qcom_die_rounds, cpu)++;
-		wfi();
+		wait = READ_ONCE(qcom_cpu_die_wait);
+		if (wait)
+			wait(cpu);
+		else
+			wfi();
 	}
 }
 #endif
