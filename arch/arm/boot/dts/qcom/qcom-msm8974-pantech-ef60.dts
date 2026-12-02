@@ -860,9 +860,10 @@
 			regulator-max-microvolt = <2700000>;
 		};
 
+		/* rear camera analog: 2.85 V (vendor cam_rvana, msm8974-camera-sensor-ef60.dtsi) */
 		pm8941_l17: l17 {
-			regulator-min-microvolt = <2700000>;
-			regulator-max-microvolt = <2700000>;
+			regulator-min-microvolt = <2850000>;
+			regulator-max-microvolt = <2850000>;
 		};
 
 		pm8941_l18: l18 {
@@ -890,14 +891,16 @@
 			regulator-boot-on;
 		};
 
+		/* rear camera focus motor: 2.85 V (vendor ef60 override of ldoa22, cam_rvaf) */
 		pm8941_l22: l22 {
-			regulator-min-microvolt = <3000000>;
-			regulator-max-microvolt = <3300000>;
+			regulator-min-microvolt = <2850000>;
+			regulator-max-microvolt = <2850000>;
 		};
 
+		/* front camera analog: 2.85 V (vendor ef60 override of ldoa23, cam_vana) */
 		pm8941_l23: l23 {
-			regulator-min-microvolt = <3000000>;
-			regulator-max-microvolt = <3000000>;
+			regulator-min-microvolt = <2850000>;
+			regulator-max-microvolt = <2850000>;
 		};
 
 		pm8941_l24: l24 {
