@@ -127,6 +127,13 @@ static void ci_hdrc_msm_enter_lpm(struct ci_hdrc *ci, bool enable)
 	 */
 	bool poll = msm_ci->lpm_wakeup && IS_ERR(ci->platdata->vbus_extcon.edev);
 	bool wake = poll && !msm_ci->hsic && ci->ulpi_ops.write;
+	/*
+	 * Bus suspend with a host on the cable (extcon boards too): the pull-up stays on
+	 * (udc_suspend()), and the host ending the suspend or resetting the port has to end
+	 * our sleep. With the PHY clock stopped only the asynchronous interrupt can say so.
+	 */
+	bool bus = msm_ci->lpm_wakeup && !msm_ci->hsic && usb_gadget_ef60_bus_sleep() &&
+		   ci->gadget.state == USB_STATE_SUSPENDED;
 
 	if (enable) {
 		if (lpm)
@@ -137,11 +144,11 @@ static void ci_hdrc_msm_enter_lpm(struct ci_hdrc *ci, bool enable)
 					   HS_PHY_ULPI_LPM_COMPARATORS_ON);
 		}
 		hw_write(ci, OP_PORTSC, PORTSC_PHCD(0), PORTSC_PHCD(0));
-		if (wake)
+		if (wake || bus)
 			hw_write(ci, OP_USBCMD,
 				 HS_USBCMD_ASYNC_INTR_CTRL | HS_USBCMD_ULPI_STP_CTRL,
 				 HS_USBCMD_ASYNC_INTR_CTRL | HS_USBCMD_ULPI_STP_CTRL);
-		if (wake && msm_ci->async_irq > 0 && !msm_ci->async_armed) {
+		if ((wake || bus) && msm_ci->async_irq > 0 && !msm_ci->async_armed) {
 			msm_ci->async_armed = true;
 			enable_irq_wake(msm_ci->async_irq);
 			enable_irq(msm_ci->async_irq);

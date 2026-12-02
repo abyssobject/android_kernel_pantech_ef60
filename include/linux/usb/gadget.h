@@ -982,6 +982,7 @@ extern int usb_gadget_ep_match_desc(struct usb_gadget *gadget,
 extern void usb_udc_vbus_handler(struct usb_gadget *gadget, bool status);
 extern void usb_gadget_expect_host(struct usb_gadget *gadget);
 extern void usb_gadget_host_present(struct usb_gadget *gadget);
+extern bool usb_gadget_ef60_bus_sleep(void);
 
 /*-------------------------------------------------------------------------*/
 

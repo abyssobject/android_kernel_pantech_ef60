@@ -1229,6 +1229,24 @@ void usb_gadget_host_present(struct usb_gadget *gadget)
 }
 EXPORT_SYMBOL_GPL(usb_gadget_host_present);
 
+/*
+ * ef60, experimental (default off; /sys/module/udc_core/parameters/ef60_sleep_on_bus_suspend):
+ * a host that has suspended the bus (a PC in standby, selective suspend of an idle device) does
+ * not keep the phone awake. The USB specification allows the device to draw next to nothing in
+ * that state; what it must do is notice the host resuming or resetting the port. The controller
+ * driver arms the PHY's asynchronous interrupt for that (ci_hdrc_msm, MPM pin 50 for the sleep
+ * with the RPM). Until 2026-12-03 the phone stayed awake for as long as a host was attached -
+ * the simple way never to miss the host, at the price of no sleep on the cable.
+ */
+static bool ef60_sleep_on_bus_suspend;
+module_param(ef60_sleep_on_bus_suspend, bool, 0644);
+
+bool usb_gadget_ef60_bus_sleep(void)
+{
+	return ef60_sleep_on_bus_suspend;
+}
+EXPORT_SYMBOL_GPL(usb_gadget_ef60_bus_sleep);
+
 static int __init ef60_usb_ws_init(void)
 {
 	if (of_machine_is_compatible("pantech,ef60")) {
@@ -1277,6 +1295,9 @@ void usb_gadget_set_state(struct usb_gadget *gadget,
 			__pm_wakeup_event(ef60_usb_ws, 5 * MSEC_PER_SEC);
 		else if (state == USB_STATE_POWERED)
 			__pm_wakeup_event(ef60_usb_ws, 20 * MSEC_PER_SEC);
+		else if (state == USB_STATE_SUSPENDED && ef60_sleep_on_bus_suspend)
+			/* a few seconds: the idle before a port reset also shows up as a suspend */
+			__pm_wakeup_event(ef60_usb_ws, 3 * MSEC_PER_SEC);
 		else
 			__pm_stay_awake(ef60_usb_ws);
 		if (READ_ONCE(ef60_gadget) != gadget) {

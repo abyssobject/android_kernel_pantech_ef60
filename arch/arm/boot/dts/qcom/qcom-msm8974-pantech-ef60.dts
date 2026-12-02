@@ -1075,8 +1075,14 @@
 	 * edge): what the PHY sees while its clock is stopped. The core
 	 * interrupt cannot fire in low power mode.
 	 */
-	interrupts = <GIC_SPI 134 IRQ_TYPE_LEVEL_HIGH>,
-		     <GIC_SPI 140 IRQ_TYPE_EDGE_RISING>;
+	/*
+	 * "async" through the MPM (pin 50 = SPI 140): requested from the GIC directly,
+	 * enable_irq_wake() armed nothing the RPM knows about, and the interrupt could not
+	 * end a sleep with the RPM (vdd_min) - found 2026-12-03.
+	 */
+	/delete-property/ interrupts;
+	interrupts-extended = <&intc GIC_SPI 134 IRQ_TYPE_LEVEL_HIGH>,
+			      <&mpm 50 IRQ_TYPE_EDGE_RISING>;
 	interrupt-names = "core", "async";
 };
 
