@@ -1077,3 +1077,54 @@
 
 	qcom,init-seq = /bits/ 8 <0x1 0x64>;
 };
+
+/*
+ * MPM: the RPM's wake-up interrupt controller. It is what can still wake the
+ * SoC once the RPM has taken the system into its sleep set (XO off, rails at
+ * their sleep level): the GIC and the TLMM do not run then.
+ *
+ * The virtual MPM registers live in the RPM message RAM at 0x1d0 (timer,
+ * enable, falling, rising, polarity, status: 2 x 32 pins each) and the RPM is
+ * told to read them with bit 1 of the APCS IPC register - the same layout and
+ * kick as the vendor's "qcom,mpm-v2" at 0xfc4281d0 / 0xf9011008, interrupt
+ * SPI 171. Pin map from the vendor's qcom,gic-map (real pins only); the GPIO
+ * pins are in pinctrl-msm8x74 (msm8x74_mpm_map).
+ *
+ * This only keeps the wake-up configuration in the vMPM. Nothing tells the
+ * RPM to latch it yet and the wake-up timer words are not written: both
+ * belong to the last-core sleep path, which does not exist yet. No sleep
+ * mode is enabled by this.
+ */
+/ {
+	mpm: interrupt-controller {
+		compatible = "qcom,mpm";
+		qcom,rpm-msg-ram = <&apss_mpm>;
+		interrupts = <GIC_SPI 171 IRQ_TYPE_EDGE_RISING>;
+		mboxes = <&apcs 1>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#power-domain-cells = <0>;
+		interrupt-parent = <&intc>;
+		qcom,mpm-pin-count = <64>;
+		qcom,mpm-pin-map = <2 184>,	/* tsens upper/lower */
+				   <47 133>,	/* usb30 hs phy */
+				   <50 140>,	/* usb1 hs async wakeup */
+				   <53 72>,	/* mdss */
+				   <62 190>;	/* SPMI: power key, RTC alarm, PMIC */
+	};
+};
+
+&rpm_msg_ram {
+	apss_mpm: sram@1d0 {
+		reg = <0x1d0 0x30>;
+	};
+};
+
+&spmi_bus {
+	/delete-property/ interrupts;
+	interrupts-extended = <&mpm 62 IRQ_TYPE_LEVEL_HIGH>;
+};
+
+&tlmm {
+	wakeup-parent = <&mpm>;
+};
