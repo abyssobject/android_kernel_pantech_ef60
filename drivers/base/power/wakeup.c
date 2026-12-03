@@ -921,7 +921,8 @@ bool pm_wakeup_pending(void)
 		suspend_abort[0] = '\0';
 		pm_get_active_wakeup_sources(suspend_abort,
 					     MAX_SUSPEND_ABORT_LEN);
-		log_suspend_abort_reason(suspend_abort);
+		/* the names can come from user space (/sys/power/wake_lock): never a format */
+		log_suspend_abort_reason("%s", suspend_abort);
 	}
 
 	return ret || atomic_read(&pm_abort_suspend) > 0;
