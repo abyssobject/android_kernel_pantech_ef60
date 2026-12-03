@@ -9,6 +9,7 @@
 #include <linux/mutex.h>
 #include <linux/module.h>
 #include <linux/suspend.h>
+#include <linux/wakeup_reason.h>
 #include <trace/events/power.h>
 
 static LIST_HEAD(syscore_list);
@@ -74,6 +75,8 @@ int syscore_suspend(void)
 	return 0;
 
  err_out:
+	log_suspend_abort_reason("System core suspend callback %pS failed",
+				 syscore->ops->suspend);
 	pr_err("PM: System core suspend callback %pS failed.\n",
 	       syscore->ops->suspend);
 
