@@ -359,6 +359,25 @@ int hfi_session_abort(struct venus_inst *inst)
 }
 EXPORT_SYMBOL_GPL(hfi_session_abort);
 
+/*
+ * End a session the firmware cannot stop in an orderly way: abort it and treat
+ * it as closed. The firmware drops the session together with its buffers, so
+ * no stop, release-resources, unset-buffers or end command may follow.
+ */
+int hfi_session_kill(struct venus_inst *inst)
+{
+	int ret;
+
+	ret = hfi_session_abort(inst);
+	if (ret)
+		return ret;
+
+	inst->state = INST_UNINIT;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(hfi_session_kill);
+
 int hfi_session_load_res(struct venus_inst *inst)
 {
 	const struct hfi_ops *ops = inst->core->ops;
@@ -454,6 +473,10 @@ int hfi_session_unset_buffers(struct venus_inst *inst,
 
 	if (test_bit(0, &inst->core->sys_error))
 		return -EIO;
+
+	/* the session is gone in the firmware (hfi_session_kill) */
+	if (inst->state == INST_UNINIT)
+		return 0;
 
 	reinit_completion(&inst->done);
 

@@ -1879,9 +1879,11 @@ static int wcn36xx_probe(struct platform_device *pdev)
 		SET_IEEE80211_PERM_ADDR(wcn->hw, addr);
 	} else if (of_machine_is_compatible("pantech,ef60")) {
 		/*
-		 * No address from the DT and nothing reads the factory one yet:
-		 * an all-zero address cannot be brought up. Use a stable,
-		 * locally administered address derived from the serial number.
+		 * No address from the DT, and the factory field the stock
+		 * driver reads (rawdata partition) is empty on units that
+		 * were never provisioned: an all-zero address cannot be
+		 * brought up. Use a stable, locally administered address
+		 * derived from the serial number.
 		 */
 		const char *sn = strstr(saved_command_line, "androidboot.serialno=");
 		u8 mac[ETH_ALEN] = { 0x02, 0xa9, 0x00, 0x00, 0x00, 0x01 };

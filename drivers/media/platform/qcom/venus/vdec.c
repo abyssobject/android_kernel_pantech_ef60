@@ -1281,9 +1281,29 @@ static int vdec_stop_capture(struct venus_inst *inst)
 	return ret;
 }
 
+/*
+ * HFI 1xx: after a source change the firmware holds the session until the
+ * capture buffers arrive. In that state it does not answer a flush (the
+ * command times out) and a following session stop ends in a firmware
+ * exception, so a client that gives up here (closes, or is killed, instead of
+ * setting up the capture queue) must be handled without either command.
+ */
+static bool vdec_v1_awaits_capture(struct venus_inst *inst)
+{
+	return IS_V1(inst->core) && inst->reconfig && !inst->streamon_cap;
+}
+
 static int vdec_stop_output(struct venus_inst *inst)
 {
 	int ret = 0;
+
+	if (vdec_v1_awaits_capture(inst)) {
+		/* nothing to flush: the firmware holds no capture buffers */
+		if (inst->codec_state != VENUS_DEC_STATE_INIT &&
+		    inst->codec_state != VENUS_DEC_STATE_CAPTURE_SETUP)
+			inst->codec_state = VENUS_DEC_STATE_SEEK;
+		return 0;
+	}
 
 	switch (inst->codec_state) {
 	case VENUS_DEC_STATE_DECODING:
@@ -1343,6 +1363,19 @@ static void vdec_session_release(struct venus_inst *inst)
 
 	mutex_lock(&inst->lock);
 	inst->codec_state = VENUS_DEC_STATE_DEINIT;
+
+	/*
+	 * Still waiting for the capture queue (see vdec_v1_awaits_capture):
+	 * abort the session. When that works the calls below only free the
+	 * local buffers.
+	 */
+	if (vdec_v1_awaits_capture(inst) && inst->state == INST_START &&
+	    !inst->session_error && !test_bit(0, &core->sys_error)) {
+		ret = hfi_session_kill(inst);
+		if (ret)
+			dev_err(core->dev_dec, "session abort failed (%d)\n", ret);
+	}
+	inst->reconfig = false;
 
 	ret = hfi_session_stop(inst);
 	abort = (ret && ret != -EINVAL) ? 1 : 0;
