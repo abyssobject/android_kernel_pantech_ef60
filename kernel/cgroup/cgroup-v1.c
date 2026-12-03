@@ -518,12 +518,17 @@ static ssize_t __cgroup1_procs_write(struct kernfs_open_file *of,
 	 * Even if we're attaching all tasks in the thread group, we only need
 	 * to check permissions on one of them. Check permissions using the
 	 * credentials from file open to protect against inherited fd attacks.
+	 *
+	 * Android: system_server (not root, CAP_SYS_NICE) places the threads
+	 * of every application into the cpu and cpuset groups, so a task that
+	 * may renice the target may also move it.
 	 */
 	cred = of->file->f_cred;
 	tcred = get_task_cred(task);
 	if (!uid_eq(cred->euid, GLOBAL_ROOT_UID) &&
 	    !uid_eq(cred->euid, tcred->uid) &&
-	    !uid_eq(cred->euid, tcred->suid))
+	    !uid_eq(cred->euid, tcred->suid) &&
+	    !file_ns_capable(of->file, tcred->user_ns, CAP_SYS_NICE))
 		ret = -EACCES;
 	put_cred(tcred);
 	if (ret)
