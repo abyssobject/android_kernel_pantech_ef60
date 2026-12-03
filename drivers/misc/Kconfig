@@ -586,6 +586,16 @@ source "drivers/misc/keba/Kconfig"
 source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
 source "drivers/misc/issei/Kconfig"
+config UID_SYS_STATS
+	bool "Per-UID statistics"
+	depends on TASK_XACCT && TASK_IO_ACCOUNTING && TRACEPOINTS
+	help
+	  Per UID based cpu time and io statistics exported to
+	  /proc/uid_cputime, /proc/uid_io and /proc/uid_procstat. Android
+	  userspace (storaged, system_server) expects these files; storaged
+	  only talks to the health HAL when /proc/uid_io/stats exists.
+	  Taken from the Android common kernel.
+
 config EF60_CAMID
 	tristate "Pantech ef60 camera sensor id probe"
 	depends on I2C && OF
