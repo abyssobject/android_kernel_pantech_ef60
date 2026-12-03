@@ -137,6 +137,10 @@ struct wcn36xx_vif {
 	u8 bss_index;
 	/* Returned from WCN36XX_HAL_ADD_STA_SELF_RSP */
 	u8 self_sta_index;
+	/* the firmware still holds the self STA (ADD_STA_SELF, not yet gone) */
+	bool self_sta_valid;
+	/* CONFIG_BSS made the self STA the STA of the BSS: DELETE_BSS frees it */
+	bool self_sta_in_bss;
 	u8 self_dpu_desc_index;
 	u8 self_ucast_dpu_sign;
 

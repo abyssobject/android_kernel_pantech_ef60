@@ -1228,7 +1228,13 @@ static void wcn36xx_remove_interface(struct ieee80211_hw *hw,
 	mutex_lock(&wcn->conf_mutex);
 
 	list_del(&vif_priv->list);
-	wcn36xx_smd_delete_sta_self(wcn, vif->addr);
+	/*
+	 * When the firmware used the self STA as the STA of the BSS (AP),
+	 * deleting that BSS already removed it; asking again fails.
+	 */
+	if (vif_priv->self_sta_valid)
+		wcn36xx_smd_delete_sta_self(wcn, vif->addr);
+	vif_priv->self_sta_valid = false;
 
 	mutex_unlock(&wcn->conf_mutex);
 }
@@ -1254,6 +1260,8 @@ static int wcn36xx_add_interface(struct ieee80211_hw *hw,
 	mutex_lock(&wcn->conf_mutex);
 
 	vif_priv->bss_index = WCN36XX_HAL_BSS_INVALID_IDX;
+	vif_priv->self_sta_valid = false;
+	vif_priv->self_sta_in_bss = false;
 	INIT_LIST_HEAD(&vif_priv->sta_list);
 	list_add(&vif_priv->list, &wcn->vif_list);
 	wcn36xx_smd_add_sta_self(wcn, vif);
