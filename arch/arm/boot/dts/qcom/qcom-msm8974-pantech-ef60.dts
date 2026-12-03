@@ -485,9 +485,9 @@
 	 * comparators did not (2026-12-02: plugged into the PC at 10:28 after
 	 * a morning without cable, the phone was not seen for an hour).
 	 *
-	 * Used as the wakeup only: every system resume re-reads the PHY's
-	 * session-valid bit and attaches the gadget (ci_resume()). The
-	 * controller does not take its VBUS state from here.
+	 * It is the wakeup interrupt and also the VBUS source of the USB
+	 * controller and of the HS PHY (extcon = <&usb_cable> in &usb and
+	 * &usb_hs1_phy, session valid through VBUSVLDEXT).
 	 */
 	usb_cable: usb-cable {
 		compatible = "linux,extcon-usb-gpio";
