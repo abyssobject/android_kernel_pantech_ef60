@@ -57,7 +57,11 @@ struct idletimer_tg {
 	u32 uid;	/* owner of the socket that ended the idle period */
 };
 
-/* Serialises the idle/active state; taken from the packet path and timers. */
+/*
+ * Serialises the idle/active state. Taken from the packet path, from the timer
+ * (softirq) and, for XT_IDLETIMER_ALARM timers, from the alarm callback, which
+ * runs in hard interrupt context - hence irqsave.
+ */
 static DEFINE_SPINLOCK(idletimer_state_lock);
 
 static LIST_HEAD(idletimer_tg_list);
@@ -122,13 +126,14 @@ static void idletimer_tg_notify_uevent(struct idletimer_tg *timer)
 	char time_msg[IDLETIMER_UEVENT_LEN];
 	char uid_msg[IDLETIMER_UEVENT_LEN];
 	char *envp[] = { iface_msg, state_msg, time_msg, uid_msg, NULL };
+	unsigned long flags;
 	bool active;
 	u32 uid;
 
-	spin_lock_bh(&idletimer_state_lock);
+	spin_lock_irqsave(&idletimer_state_lock, flags);
 	active = timer->active;
 	uid = timer->uid;
-	spin_unlock_bh(&idletimer_state_lock);
+	spin_unlock_irqrestore(&idletimer_state_lock, flags);
 
 	snprintf(iface_msg, sizeof(iface_msg), "INTERFACE=%s",
 		 timer->attr.attr.name);
@@ -157,12 +162,14 @@ static void idletimer_tg_work(struct work_struct *work)
 
 static void idletimer_tg_set_idle(struct idletimer_tg *timer)
 {
+	unsigned long flags;
+
 	if (!timer->send_nl_msg)
 		return;
 
-	spin_lock_bh(&idletimer_state_lock);
+	spin_lock_irqsave(&idletimer_state_lock, flags);
 	timer->active = false;
-	spin_unlock_bh(&idletimer_state_lock);
+	spin_unlock_irqrestore(&idletimer_state_lock, flags);
 }
 
 /*
@@ -172,12 +179,13 @@ static void idletimer_tg_set_idle(struct idletimer_tg *timer)
 static void idletimer_tg_set_active(struct idletimer_tg *timer,
 				    const struct sk_buff *skb)
 {
+	unsigned long flags;
 	bool was_active;
 
 	if (!timer->send_nl_msg)
 		return;
 
-	spin_lock_bh(&idletimer_state_lock);
+	spin_lock_irqsave(&idletimer_state_lock, flags);
 	was_active = timer->active;
 	timer->active = true;
 	if (!was_active && skb) {
@@ -187,7 +195,7 @@ static void idletimer_tg_set_active(struct idletimer_tg *timer,
 			timer->uid = from_kuid_munged(&init_user_ns,
 						      sk_uid(sk));
 	}
-	spin_unlock_bh(&idletimer_state_lock);
+	spin_unlock_irqrestore(&idletimer_state_lock, flags);
 
 	if (!was_active)
 		schedule_work(&timer->work);
