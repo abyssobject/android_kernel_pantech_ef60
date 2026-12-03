@@ -266,6 +266,20 @@ struct wcn36xx {
 	struct mutex		scan_lock;
 	bool			scan_aborted;
 
+	/*
+	 * Scheduled scan. The firmware of the ef60 (WCN3680, API 1.5.1.2) has
+	 * no PNO capability, only SCAN_OFFLOAD: the host repeats an offloaded
+	 * scan and reports when one of the match sets was seen.
+	 */
+	struct delayed_work	sched_scan_work;
+	struct cfg80211_scan_request *sched_scan_req;
+	struct cfg80211_match_set *sched_scan_match;
+	int			sched_scan_n_match;
+	struct ieee80211_vif	*sched_scan_vif;
+	unsigned long		sched_scan_interval;
+	bool			sched_scan_running;
+	struct completion	sched_scan_idle;
+
 	/* DXE channels */
 	struct wcn36xx_dxe_ch	dxe_tx_l_ch;	/* TX low */
 	struct wcn36xx_dxe_ch	dxe_tx_h_ch;	/* TX high */
@@ -313,6 +327,7 @@ static inline bool wcn36xx_is_fw_version(struct wcn36xx *wcn,
 		wcn->fw_revision == revision);
 }
 void wcn36xx_set_default_rates(struct wcn36xx_hal_supported_rates *rates);
+void wcn36xx_sched_scan_done(struct wcn36xx *wcn, bool aborted);
 void wcn36xx_set_default_rates_v1(struct wcn36xx_hal_supported_rates_v1 *rates);
 
 static inline

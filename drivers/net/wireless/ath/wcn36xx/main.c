@@ -280,11 +280,246 @@ out_err:
 	return ret;
 }
 
-static void wcn36xx_stop(struct ieee80211_hw *hw, bool suspend)
+/*
+ * Scheduled scan without PNO in the firmware: an offloaded scan every
+ * interval, as long as the interface is not associated. mac80211 hears of it
+ * only when a network of the match sets is in the results.
+ */
+static bool wcn36xx_sched_scan_matched(struct wcn36xx *wcn)
+{
+	struct wiphy *wiphy = wcn->hw->wiphy;
+	int i;
+
+	if (!wcn->sched_scan_n_match)
+		return true;
+
+	for (i = 0; i < wcn->sched_scan_n_match; i++) {
+		struct cfg80211_match_set *m = &wcn->sched_scan_match[i];
+		struct cfg80211_bss *bss;
+		bool ok;
+
+		if (!m->ssid.ssid_len)
+			return true;
+
+		/* entries older than 30 s are not returned */
+		bss = cfg80211_get_bss(wiphy, NULL, NULL, m->ssid.ssid,
+				       m->ssid.ssid_len, IEEE80211_BSS_TYPE_ANY,
+				       IEEE80211_PRIVACY_ANY);
+		if (!bss)
+			continue;
+		ok = m->rssi_thold == NL80211_SCAN_RSSI_THOLD_OFF ||
+		     bss->signal >= m->rssi_thold * 100;
+		cfg80211_put_bss(wiphy, bss);
+		if (ok)
+			return true;
+	}
+
+	return false;
+}
+
+/* The firmware finished (or gave up) a scan of the scheduled scan. */
+void wcn36xx_sched_scan_done(struct wcn36xx *wcn, bool aborted)
+{
+	bool report = false;
+
+	mutex_lock(&wcn->scan_lock);
+	if (!wcn->sched_scan_running) {
+		mutex_unlock(&wcn->scan_lock);
+		return;
+	}
+	wcn->sched_scan_running = false;
+	wcn->scan_req = NULL;
+	if (wcn->sched_scan_req) {
+		report = !aborted && wcn36xx_sched_scan_matched(wcn);
+		queue_delayed_work(system_freezable_wq, &wcn->sched_scan_work,
+				   wcn->sched_scan_interval);
+	}
+	mutex_unlock(&wcn->scan_lock);
+	complete_all(&wcn->sched_scan_idle);
+
+	if (report)
+		ieee80211_sched_scan_results(wcn->hw);
+}
+
+static void wcn36xx_sched_scan_work(struct work_struct *work)
+{
+	struct wcn36xx *wcn = container_of(to_delayed_work(work),
+					   struct wcn36xx, sched_scan_work);
+	struct cfg80211_scan_request *req;
+	struct ieee80211_vif *vif;
+
+	mutex_lock(&wcn->scan_lock);
+	req = wcn->sched_scan_req;
+	vif = wcn->sched_scan_vif;
+	if (!req) {
+		mutex_unlock(&wcn->scan_lock);
+		return;
+	}
+	if (wcn->scan_req || wcn->sw_scan || vif->cfg.assoc) {
+		/* a scan of mac80211 is on its way, or nothing to look for */
+		queue_delayed_work(system_freezable_wq, &wcn->sched_scan_work,
+				   vif->cfg.assoc ? wcn->sched_scan_interval :
+						    5 * HZ);
+		mutex_unlock(&wcn->scan_lock);
+		return;
+	}
+	wcn->scan_aborted = false;
+	wcn->scan_req = req;
+	wcn->sched_scan_running = true;
+	reinit_completion(&wcn->sched_scan_idle);
+	mutex_unlock(&wcn->scan_lock);
+
+	wcn36xx_smd_update_channel_list(wcn, req);
+	if (wcn36xx_smd_start_hw_scan(wcn, vif, req))
+		wcn36xx_sched_scan_done(wcn, true);
+}
+
+/* Stop a running scan of the scheduled scan and wait until it is gone. */
+static void wcn36xx_sched_scan_abort(struct wcn36xx *wcn, bool tell_fw)
+{
+	bool running;
+
+	mutex_lock(&wcn->scan_lock);
+	running = wcn->sched_scan_running;
+	mutex_unlock(&wcn->scan_lock);
+	if (!running)
+		return;
+
+	if (tell_fw) {
+		wcn36xx_smd_stop_hw_scan(wcn);
+		if (wait_for_completion_timeout(&wcn->sched_scan_idle,
+						msecs_to_jiffies(2000)))
+			return;
+		wcn36xx_warn("scheduled scan: no end of scan from the firmware\n");
+	}
+	wcn36xx_sched_scan_done(wcn, true);
+}
+
+static void wcn36xx_sched_scan_cleanup(struct wcn36xx *wcn, bool tell_fw)
+{
+	struct cfg80211_scan_request *req;
+	struct cfg80211_match_set *match;
+
+	cancel_delayed_work_sync(&wcn->sched_scan_work);
+
+	mutex_lock(&wcn->scan_lock);
+	req = wcn->sched_scan_req;
+	match = wcn->sched_scan_match;
+	wcn->sched_scan_req = NULL;
+	wcn->sched_scan_match = NULL;
+	wcn->sched_scan_n_match = 0;
+	mutex_unlock(&wcn->scan_lock);
+
+	/* the request is still in use by a running scan */
+	wcn36xx_sched_scan_abort(wcn, tell_fw);
+	cancel_delayed_work_sync(&wcn->sched_scan_work);
+
+	mutex_lock(&wcn->scan_lock);
+	wcn->sched_scan_vif = NULL;
+	mutex_unlock(&wcn->scan_lock);
+
+	if (req) {
+		kfree(req->ssids);
+		kfree(req);
+	}
+	kfree(match);
+}
+
+static int wcn36xx_sched_scan_start(struct ieee80211_hw *hw,
+				    struct ieee80211_vif *vif,
+				    struct cfg80211_sched_scan_request *req,
+				    struct ieee80211_scan_ies *ies)
+{
+	struct wcn36xx *wcn = hw->priv;
+	struct cfg80211_scan_request *sreq;
+	struct cfg80211_match_set *match = NULL;
+	struct cfg80211_ssid *ssids = NULL;
+	u32 n_channels, interval;
+	int n_ssids, i;
+
+	if (!wcn36xx_firmware_get_feat_caps(wcn->fw_feat_caps, SCAN_OFFLOAD))
+		return -EOPNOTSUPP;
+
+	/* the offloaded scan takes 48 channels */
+	n_channels = min_t(u32, req->n_channels, 48);
+	if (n_channels < req->n_channels)
+		wcn36xx_warn("scheduled scan: %u of %u channels\n",
+			     n_channels, req->n_channels);
+
+	sreq = kzalloc(struct_size(sreq, channels, n_channels), GFP_KERNEL);
+	if (!sreq)
+		return -ENOMEM;
+	sreq->n_channels = n_channels;
+	for (i = 0; i < n_channels; i++)
+		sreq->channels[i] = req->channels[i];
+
+	n_ssids = min_t(int, req->n_ssids, WCN36XX_MAX_SCAN_SSIDS);
+	if (n_ssids > 0) {
+		ssids = kmemdup_array(req->ssids, n_ssids, sizeof(*ssids),
+				      GFP_KERNEL);
+		if (!ssids)
+			goto nomem;
+		sreq->ssids = ssids;
+		sreq->n_ssids = n_ssids;
+	}
+
+	if (req->n_match_sets > 0) {
+		match = kmemdup_array(req->match_sets, req->n_match_sets,
+				      sizeof(*match), GFP_KERNEL);
+		if (!match)
+			goto nomem;
+	}
+
+	interval = req->n_scan_plans ? req->scan_plans[0].interval : 60;
+	interval = clamp_t(u32, interval, 10, 3600);
+
+	mutex_lock(&wcn->scan_lock);
+	if (wcn->sched_scan_req) {
+		mutex_unlock(&wcn->scan_lock);
+		kfree(match);
+		kfree(ssids);
+		kfree(sreq);
+		return -EBUSY;
+	}
+	wcn->sched_scan_req = sreq;
+	wcn->sched_scan_match = match;
+	wcn->sched_scan_n_match = match ? req->n_match_sets : 0;
+	wcn->sched_scan_vif = vif;
+	wcn->sched_scan_interval = secs_to_jiffies(interval);
+	mutex_unlock(&wcn->scan_lock);
+
+	wcn36xx_dbg(WCN36XX_DBG_MAC,
+		    "sched scan start: %u channels, %d ssids, %d match sets, every %u s\n",
+		    n_channels, n_ssids, req->n_match_sets, interval);
+
+	queue_delayed_work(system_freezable_wq, &wcn->sched_scan_work,
+			   secs_to_jiffies(req->delay) + HZ / 2);
+	return 0;
+
+nomem:
+	kfree(match);
+	kfree(ssids);
+	kfree(sreq);
+	return -ENOMEM;
+}
+
+static int wcn36xx_sched_scan_stop(struct ieee80211_hw *hw,
+				   struct ieee80211_vif *vif)
 {
 	struct wcn36xx *wcn = hw->priv;
 
+	wcn36xx_dbg(WCN36XX_DBG_MAC, "sched scan stop\n");
+	wcn36xx_sched_scan_cleanup(wcn, true);
+	return 0;
+}
+
+static void wcn36xx_stop(struct ieee80211_hw *hw, bool suspend){
+	struct wcn36xx *wcn = hw->priv;
+
 	wcn36xx_dbg(WCN36XX_DBG_MAC, "mac stop\n");
+
+	/* the firmware goes down: no stop request for a running scan */
+	wcn36xx_sched_scan_cleanup(wcn, false);
 
 	mutex_lock(&wcn->scan_lock);
 	if (wcn->scan_req) {
@@ -647,6 +882,9 @@ static int wcn36xx_hw_scan(struct ieee80211_hw *hw,
 			     hw_req->req.n_channels);
 		return 1;
 	}
+
+	/* a scan asked for by mac80211 goes before one of the scheduled scan */
+	wcn36xx_sched_scan_abort(wcn, true);
 
 	mutex_lock(&wcn->scan_lock);
 	if (wcn->scan_req) {
@@ -1371,6 +1609,8 @@ static const struct ieee80211_ops wcn36xx_ops = {
 	.set_key		= wcn36xx_set_key,
 	.hw_scan		= wcn36xx_hw_scan,
 	.cancel_hw_scan		= wcn36xx_cancel_hw_scan,
+	.sched_scan_start	= wcn36xx_sched_scan_start,
+	.sched_scan_stop	= wcn36xx_sched_scan_stop,
 	.sw_scan_start		= wcn36xx_sw_scan_start,
 	.sw_scan_complete	= wcn36xx_sw_scan_complete,
 	.bss_info_changed	= wcn36xx_bss_info_changed,
@@ -1448,6 +1688,12 @@ static int wcn36xx_init_ieee80211(struct wcn36xx *wcn)
 
 	wcn->hw->wiphy->max_scan_ssids = WCN36XX_MAX_SCAN_SSIDS;
 	wcn->hw->wiphy->max_scan_ie_len = WCN36XX_MAX_SCAN_IE_LEN;
+
+	/* scheduled scan by repeated offloaded scans, see wcn36xx_sched_scan_start() */
+	wcn->hw->wiphy->max_sched_scan_reqs = 1;
+	wcn->hw->wiphy->max_sched_scan_ssids = WCN36XX_MAX_SCAN_SSIDS;
+	wcn->hw->wiphy->max_match_sets = 16;
+	wcn->hw->wiphy->max_sched_scan_ie_len = WCN36XX_MAX_SCAN_IE_LEN;
 
 	wcn->hw->wiphy->cipher_suites = cipher_suites;
 	wcn->hw->wiphy->n_cipher_suites = ARRAY_SIZE(cipher_suites);
@@ -1585,6 +1831,8 @@ static int wcn36xx_probe(struct platform_device *pdev)
 	mutex_init(&wcn->conf_mutex);
 	mutex_init(&wcn->hal_mutex);
 	mutex_init(&wcn->scan_lock);
+	INIT_DELAYED_WORK(&wcn->sched_scan_work, wcn36xx_sched_scan_work);
+	init_completion(&wcn->sched_scan_idle);
 	__skb_queue_head_init(&wcn->amsdu);
 
 	wcn->hal_buf = devm_kmalloc(wcn->dev, WCN36XX_HAL_BUF_SIZE, GFP_KERNEL);

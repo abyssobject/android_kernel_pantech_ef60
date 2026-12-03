@@ -2686,6 +2686,17 @@ static int wcn36xx_smd_hw_scan_ind(struct wcn36xx *wcn, void *buf, size_t len)
 		fallthrough;
 	case WCN36XX_HAL_SCAN_IND_COMPLETED:
 		mutex_lock(&wcn->scan_lock);
+		if (wcn->sched_scan_running) {
+			/* a scan of the scheduled scan, not one of mac80211 */
+			mutex_unlock(&wcn->scan_lock);
+			wcn36xx_sched_scan_done(wcn, scan_info.aborted);
+			break;
+		}
+		if (!wcn->scan_req) {
+			/* late indication of a scan that was given up */
+			mutex_unlock(&wcn->scan_lock);
+			break;
+		}
 		wcn->scan_req = NULL;
 		if (wcn->scan_aborted)
 			scan_info.aborted = true;
