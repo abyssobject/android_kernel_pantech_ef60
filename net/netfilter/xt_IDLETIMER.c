@@ -28,6 +28,12 @@
 #include <linux/kobject.h>
 #include <linux/workqueue.h>
 #include <linux/sysfs.h>
+#include <linux/spinlock.h>
+#include <linux/timekeeping.h>
+#include <linux/uidgid.h>
+#include <linux/user_namespace.h>
+#include <net/sock.h>
+#include <net/inet_sock.h>
 
 struct idletimer_tg {
 	struct list_head entry;
@@ -40,7 +46,19 @@ struct idletimer_tg {
 
 	unsigned int refcnt;
 	u8 timer_type;
+
+	/*
+	 * send_nl_msg: report every idle <-> active change as a uevent of the
+	 * xt_idletimer device. Android's netd turns these into the network
+	 * activity callbacks of the framework.
+	 */
+	bool send_nl_msg;
+	bool active;	/* protected by idletimer_state_lock */
+	u32 uid;	/* owner of the socket that ended the idle period */
 };
+
+/* Serialises the idle/active state; taken from the packet path and timers. */
+static DEFINE_SPINLOCK(idletimer_state_lock);
 
 static LIST_HEAD(idletimer_tg_list);
 static DEFINE_MUTEX(list_mutex);
@@ -90,18 +108,96 @@ static ssize_t idletimer_tg_show(struct device *dev,
 	return sysfs_emit(buf, "0\n");
 }
 
+#define IDLETIMER_UEVENT_LEN	64
+
+/*
+ * uevent of the xt_idletimer device (SUBSYSTEM=xt_idletimer):
+ *   INTERFACE=<label> STATE=active|inactive TIME_NS=<boottime> UID=<uid>
+ * UID is only filled in for "active".
+ */
+static void idletimer_tg_notify_uevent(struct idletimer_tg *timer)
+{
+	char iface_msg[IDLETIMER_UEVENT_LEN];
+	char state_msg[IDLETIMER_UEVENT_LEN];
+	char time_msg[IDLETIMER_UEVENT_LEN];
+	char uid_msg[IDLETIMER_UEVENT_LEN];
+	char *envp[] = { iface_msg, state_msg, time_msg, uid_msg, NULL };
+	bool active;
+	u32 uid;
+
+	spin_lock_bh(&idletimer_state_lock);
+	active = timer->active;
+	uid = timer->uid;
+	spin_unlock_bh(&idletimer_state_lock);
+
+	snprintf(iface_msg, sizeof(iface_msg), "INTERFACE=%s",
+		 timer->attr.attr.name);
+	snprintf(state_msg, sizeof(state_msg), "STATE=%s",
+		 active ? "active" : "inactive");
+	snprintf(time_msg, sizeof(time_msg), "TIME_NS=%llu",
+		 ktime_get_boottime_ns());
+	if (active)
+		snprintf(uid_msg, sizeof(uid_msg), "UID=%u", uid);
+	else
+		snprintf(uid_msg, sizeof(uid_msg), "UID=");
+
+	kobject_uevent_env(idletimer_tg_kobj, KOBJ_CHANGE, envp);
+}
+
 static void idletimer_tg_work(struct work_struct *work)
 {
 	struct idletimer_tg *timer = container_of(work, struct idletimer_tg,
 						  work);
 
 	sysfs_notify(idletimer_tg_kobj, NULL, timer->attr.attr.name);
+
+	if (timer->send_nl_msg)
+		idletimer_tg_notify_uevent(timer);
+}
+
+static void idletimer_tg_set_idle(struct idletimer_tg *timer)
+{
+	if (!timer->send_nl_msg)
+		return;
+
+	spin_lock_bh(&idletimer_state_lock);
+	timer->active = false;
+	spin_unlock_bh(&idletimer_state_lock);
+}
+
+/*
+ * A packet (or a rule that reuses the label) restarted the timer. If the
+ * interface was idle, remember who woke it and report the change.
+ */
+static void idletimer_tg_set_active(struct idletimer_tg *timer,
+				    const struct sk_buff *skb)
+{
+	bool was_active;
+
+	if (!timer->send_nl_msg)
+		return;
+
+	spin_lock_bh(&idletimer_state_lock);
+	was_active = timer->active;
+	timer->active = true;
+	if (!was_active && skb) {
+		const struct sock *sk = skb_to_full_sk(skb);
+
+		if (sk && sk_fullsock(sk))
+			timer->uid = from_kuid_munged(&init_user_ns,
+						      sk_uid(sk));
+	}
+	spin_unlock_bh(&idletimer_state_lock);
+
+	if (!was_active)
+		schedule_work(&timer->work);
 }
 
 static void idletimer_tg_expired(struct timer_list *t)
 {
 	struct idletimer_tg *timer = timer_container_of(timer, t, timer);
 
+	idletimer_tg_set_idle(timer);
 	schedule_work(&timer->work);
 }
 
@@ -109,6 +205,7 @@ static void idletimer_tg_alarmproc(struct alarm *alarm, ktime_t now)
 {
 	struct idletimer_tg *timer = alarm->data;
 
+	idletimer_tg_set_idle(timer);
 	schedule_work(&timer->work);
 }
 
@@ -227,6 +324,10 @@ static int idletimer_tg_create_v1(struct idletimer_tg_info_v1 *info)
 	list_add(&info->timer->entry, &idletimer_tg_list);
 	info->timer->timer_type = info->timer_type;
 	info->timer->refcnt = 1;
+	info->timer->send_nl_msg = info->send_nl_msg;
+	/* a new timer starts running, so the label starts out active */
+	info->timer->active = true;
+	info->timer->uid = 0;
 
 	INIT_WORK(&info->timer->work, idletimer_tg_work);
 
@@ -272,6 +373,8 @@ static unsigned int idletimer_tg_target_v1(struct sk_buff *skb,
 					 const struct xt_action_param *par)
 {
 	const struct idletimer_tg_info_v1 *info = par->targinfo;
+
+	idletimer_tg_set_active(info->timer, skb);
 
 	if (info->timer->timer_type & XT_IDLETIMER_ALARM) {
 		idletimer_start_alarm_sec(info->timer, info->timeout);
@@ -341,8 +444,8 @@ static int idletimer_tg_checkentry_v1(const struct xt_tgchk_param *par)
 	struct idletimer_tg_info_v1 *info = par->targinfo;
 	int ret;
 
-	if (info->send_nl_msg)
-		return -EOPNOTSUPP;
+	if (info->send_nl_msg > 1)
+		return -EINVAL;
 
 	ret = idletimer_tg_helper((struct idletimer_tg_info *)info);
 	if(ret < 0)
@@ -362,6 +465,7 @@ static int idletimer_tg_checkentry_v1(const struct xt_tgchk_param *par)
 		}
 
 		info->timer->refcnt++;
+		idletimer_tg_set_active(info->timer, NULL);
 		if (info->timer_type & XT_IDLETIMER_ALARM) {
 			/* calculate remaining expiry time */
 			ktime_t tout = alarm_expires_remaining(&info->timer->alarm);
