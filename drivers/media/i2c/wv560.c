@@ -31,6 +31,8 @@
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/slab.h>
+#include <linux/sysfs.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-event.h>
@@ -51,6 +53,20 @@
 
 #define WV560_MAX_POS		1023
 
+/*
+ * Module EEPROM (vendor DT qcom,eeprom@a0 "rohm_eeprom": blocks of 6 bytes at
+ * 0x0000, 884 at 0x0006, 4 at 0x06f4; 2 KiB, it answers at 0x50..0x57). The
+ * last block is the autofocus calibration: infinity and macro positions in the
+ * actuator's 0..1023 scale, big endian (this phone: 378 = the lens' rest
+ * position measured without power, and 744). Read with "current address" reads
+ * only - no write of any kind reaches the EEPROM - over the whole 2 KiB, which
+ * brings its address counter back to 0 where power-up put it.
+ */
+#define WV560_EEPROM_ADDR	0x50
+#define WV560_EEPROM_SIZE	2048
+#define WV560_EEPROM_CHUNK	8
+#define WV560_EEPROM_AF		0x06f4
+
 struct wv560 {
 	struct i2c_client *client;
 	struct v4l2_subdev sd;
@@ -58,7 +74,77 @@ struct wv560 {
 	struct regulator *vcc;
 	struct mutex lock;
 	bool ready;	/* set up since the node was opened */
+	bool cal_done;	/* EEPROM read (whatever it held) */
+	int af_inf, af_macro;	/* -1: unknown */
 };
+
+static bool wv560_all_ff(const u8 *p, int n)
+{
+	while (n--)
+		if (*p++ != 0xff)
+			return false;
+	return true;
+}
+
+/* sensor powered (the actuator just answered): read the module's AF calibration once */
+static void wv560_read_cal(struct wv560 *w)
+{
+	struct i2c_adapter *adap = w->client->adapter;
+	int off, inf, macro;
+	u8 *buf;
+
+	buf = kmalloc(WV560_EEPROM_SIZE, GFP_KERNEL);
+	if (!buf)
+		return;
+	for (off = 0; off < WV560_EEPROM_SIZE; off += WV560_EEPROM_CHUNK) {
+		struct i2c_msg m = {
+			.addr = WV560_EEPROM_ADDR, .flags = I2C_M_RD,
+			.len = WV560_EEPROM_CHUNK, .buf = buf + off,
+		};
+
+		if (i2c_transfer(adap, &m, 1) != 1) {
+			/* the counter is now off 0 until the module loses power: try at the next open */
+			dev_info(&w->client->dev, "EEPROM read failed at %d\n", off);
+			goto out;
+		}
+	}
+	w->cal_done = true;
+
+	inf = (buf[WV560_EEPROM_AF] << 8) | buf[WV560_EEPROM_AF + 1];
+	macro = (buf[WV560_EEPROM_AF + 2] << 8) | buf[WV560_EEPROM_AF + 3];
+	/* the AF block sits between erased (0xff) areas: a shifted read shows up here */
+	if (!wv560_all_ff(buf + WV560_EEPROM_AF - 16, 16) ||
+	    !wv560_all_ff(buf + WV560_EEPROM_AF + 8, 8) ||
+	    inf < 100 || macro > WV560_MAX_POS || macro < inf + 100) {
+		dev_info(&w->client->dev, "no AF calibration in the EEPROM (%d %d)\n", inf, macro);
+		goto out;
+	}
+	w->af_inf = inf;
+	w->af_macro = macro;
+	dev_info(&w->client->dev, "AF calibration: infinity %d, macro %d\n", inf, macro);
+out:
+	kfree(buf);
+}
+
+static ssize_t af_calibration_show(struct device *dev, struct device_attribute *attr, char *out)
+{
+	struct v4l2_subdev *sd = i2c_get_clientdata(to_i2c_client(dev));
+	struct wv560 *w = container_of(sd, struct wv560, sd);
+	int inf, macro;
+
+	mutex_lock(&w->lock);
+	inf = w->af_inf;
+	macro = w->af_macro;
+	mutex_unlock(&w->lock);
+	return sysfs_emit(out, "%d %d\n", inf, macro);
+}
+static DEVICE_ATTR_RO(af_calibration);
+
+static struct attribute *wv560_attrs[] = {
+	&dev_attr_af_calibration.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(wv560);
 
 static inline struct wv560 *to_wv560(struct v4l2_ctrl *ctrl)
 {
@@ -129,6 +215,8 @@ static int wv560_set_ctrl(struct v4l2_ctrl *ctrl)
 				"no answer (%d): is the sensor streaming?\n", ret);
 		else
 			w->ready = true;
+		if (w->ready && !w->cal_done)
+			wv560_read_cal(w);
 	}
 	if (!ret)
 		ret = i2c_smbus_write_byte_data(w->client, WV560_REG_TARGET_L,
@@ -195,6 +283,8 @@ static int wv560_probe(struct i2c_client *client)
 	if (!w)
 		return -ENOMEM;
 	w->client = client;
+	w->af_inf = -1;
+	w->af_macro = -1;
 	mutex_init(&w->lock);
 
 	w->vcc = devm_regulator_get(&client->dev, "vcc");
@@ -263,6 +353,7 @@ static struct i2c_driver wv560_driver = {
 	.driver = {
 		.name = "wv560",
 		.of_match_table = wv560_of_match,
+		.dev_groups = wv560_groups,
 	},
 	.probe = wv560_probe,
 	.remove = wv560_remove,
