@@ -56,9 +56,9 @@
 /*
  * Module EEPROM (vendor DT qcom,eeprom@a0 "rohm_eeprom": blocks of 6 bytes at
  * 0x0000, 884 at 0x0006, 4 at 0x06f4; 2 KiB, it answers at 0x50..0x57). The
- * last block is the autofocus calibration: infinity and macro positions in the
- * actuator's 0..1023 scale, big endian (this phone: 378 = the lens' rest
- * position measured without power, and 744). Read with "current address" reads
+ * last block is the autofocus calibration: two positions in the actuator's
+ * 0..1023 scale, big endian (this phone: 744 and 378; 378 = the lens' rest
+ * position measured without power = infinity). Read with "current address" reads
  * only - no write of any kind reaches the EEPROM - over the whole 2 KiB, which
  * brings its address counter back to 0 where power-up put it.
  */
@@ -110,8 +110,15 @@ static void wv560_read_cal(struct wv560 *w)
 	}
 	w->cal_done = true;
 
+	/*
+	 * Two big endian positions; which one is stored first is not documented
+	 * (this module: 744 then 378). Infinity is the lower one: it is the side
+	 * of the lens' rest position (about 380 here).
+	 */
 	inf = (buf[WV560_EEPROM_AF] << 8) | buf[WV560_EEPROM_AF + 1];
 	macro = (buf[WV560_EEPROM_AF + 2] << 8) | buf[WV560_EEPROM_AF + 3];
+	if (inf > macro)
+		swap(inf, macro);
 	/* the AF block sits between erased (0xff) areas: a shifted read shows up here */
 	if (!wv560_all_ff(buf + WV560_EEPROM_AF - 16, 16) ||
 	    !wv560_all_ff(buf + WV560_EEPROM_AF + 8, 8) ||
