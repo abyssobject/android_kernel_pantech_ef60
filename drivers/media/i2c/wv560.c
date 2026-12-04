@@ -119,9 +119,14 @@ static void wv560_read_cal(struct wv560 *w)
 	macro = (buf[WV560_EEPROM_AF + 2] << 8) | buf[WV560_EEPROM_AF + 3];
 	if (inf > macro)
 		swap(inf, macro);
-	/* the AF block sits between erased (0xff) areas: a shifted read shows up here */
+	/*
+	 * Layout around the block on this module: 0x06e4..0x06f3 erased (0xff),
+	 * 0x06f4 the two positions, 0x06f8 four more bytes (a check value?),
+	 * 0x06fc..0x06ff erased, other data from 0x0702. A read shifted by the
+	 * address counter not starting at 0 shows up in the erased parts.
+	 */
 	if (!wv560_all_ff(buf + WV560_EEPROM_AF - 16, 16) ||
-	    !wv560_all_ff(buf + WV560_EEPROM_AF + 8, 8) ||
+	    !wv560_all_ff(buf + WV560_EEPROM_AF + 8, 4) ||
 	    inf < 100 || macro > WV560_MAX_POS || macro < inf + 100) {
 		dev_info(&w->client->dev, "no AF calibration in the EEPROM (%d %d)\n", inf, macro);
 		goto out;
