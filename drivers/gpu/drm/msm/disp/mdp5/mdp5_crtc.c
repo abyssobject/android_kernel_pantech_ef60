@@ -769,8 +769,19 @@ static int mdp5_crtc_atomic_check(struct drm_crtc *crtc,
 
 	/* verify that there are not too many planes attached to crtc
 	 * and that we don't have conflicting mixer stages:
+	 *
+	 * Stage values run from STAGE_BASE (1) up to and including
+	 * lm.nb_stages - the cursor plane is put on lm.nb_stages below. The
+	 * planes take start .. start + cnt - 1 (with a cursor, the cursor
+	 * takes the top one instead), so the top stage used is
+	 * start + cnt - 1 either way. Rejecting when it merely equals
+	 * nb_stages kept the top stage empty without a cursor: on MSM8974
+	 * four planes instead of five (the stock mdss blended up to STAGE_4),
+	 * and a fifth layer - the status bar over the wallpaper, two app
+	 * windows and the navigation bar - sent the whole frame to GPU
+	 * composition.
 	 */
-	if ((cnt + start - 1) >= hw_cfg->lm.nb_stages) {
+	if ((cnt + start - 1) > hw_cfg->lm.nb_stages) {
 		/*
 		 * Userspace probes plane configurations with TEST_ONLY commits
 		 * and falls back to GPU composition when this is rejected; it
