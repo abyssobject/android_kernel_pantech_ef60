@@ -89,7 +89,16 @@ static int ef60_on(struct ef60_r63311 *ctx)
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_CABC_MIN_BRIGHTNESS, 0x00, 0x28);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0x00, EF60_BL_DEFAULT);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x2c);
+	/*
+	 * BCTRL | BL, without the stock DD (display dimming) bit (stock: 0x2c).
+	 * With DD set, the R63311 ramps towards the 51 value above after sleep-out
+	 * and drops a brightness written during that ramp: the first level Android
+	 * sends after a screen off/on (about 170 ms after this sequence) was lost
+	 * and the panel ended at 0x6e whatever the user had chosen (0x52 read-back:
+	 * 74 five seconds after "51 = 8", 8 with DD clear). Android ramps the
+	 * brightness in software, so the panel's own dimming is not needed.
+	 */
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x24);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_POWER_SAVE, 0x01);
 
 	/* Downstream order: display on, then exit sleep + 120 ms */
@@ -290,14 +299,22 @@ static int ef60_bl_update_status(struct backlight_device *bl)
 		return 0;
 
 	/* stock: level 0 -> BL_EN low; first non-zero level -> BL_EN high */
-	if (ctx->bl_en_gpio)
-		gpiod_set_value_cansleep(ctx->bl_en_gpio, brightness ? 1 : 0);
-	if (!brightness)
+	if (!brightness) {
+		if (ctx->bl_en_gpio)
+			gpiod_set_value_cansleep(ctx->bl_en_gpio, 0);
 		return 0;
+	}
 
+	/*
+	 * Level first, then BL_EN: after a panel power-on the brightness
+	 * register still holds the on-sequence value (0x6e), which would be
+	 * shown for the length of this command if BL_EN came up first.
+	 */
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	if (ctx->bl_en_gpio)
+		gpiod_set_value_cansleep(ctx->bl_en_gpio, 1);
 	if (ret < 0)
 		dev_warn_ratelimited(&dsi->dev, "ef60 panel: brightness %u failed: %d\n",
 				     brightness, ret);
