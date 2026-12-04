@@ -48,6 +48,8 @@
 #define CFG_CURRENT_LIMIT_DC_MASK		0xf0
 #define CFG_CURRENT_LIMIT_DC_SHIFT		4
 #define CFG_CURRENT_LIMIT_USB_MASK		0x0f
+#define CFG_CHARGE_CONTROL			0x04
+#define CFG_CHARGE_CONTROL_TERM_DISABLED	BIT(6)
 #define CFG_FLOAT_VOLTAGE			0x03
 #define CFG_FLOAT_VOLTAGE_FLOAT_MASK		0x3f
 #define CFG_FLOAT_VOLTAGE_THRESHOLD_MASK	0xc0
@@ -252,6 +254,13 @@ struct smb347_charger {
 	struct work_struct	limit_work;
 	struct alarm		limit_alarm;
 	struct wakeup_source	*limit_ws;
+
+	/*
+	 * ef60 end of charge (smb347_eoc_update), under ef60_lock.
+	 * eoc_term: current termination is on (CFG_CHARGE_CONTROL bit 6 clear).
+	 */
+	bool			eoc;
+	bool			eoc_term;
 };
 
 enum smb_charger_chipid {
@@ -430,6 +439,7 @@ static inline int smb347_charging_disable(struct smb347_charger *smb)
 
 static void smb347_ef60_power_removed(struct smb347_charger *smb);
 static void smb347_limit_update(struct smb347_charger *smb);
+static void smb347_eoc_update(struct smb347_charger *smb);
 
 static int smb347_start_stop_charging(struct smb347_charger *smb)
 {
@@ -440,8 +450,9 @@ static int smb347_start_stop_charging(struct smb347_charger *smb)
 
 	mutex_lock(&smb->ef60_lock);
 
-	/* the charging limit for the new power source state */
+	/* the charging limit and end of charge for the new power source state */
 	smb347_limit_update(smb);
+	smb347_eoc_update(smb);
 
 	/*
 	 * Depending on whether valid power source is connected or not, we
@@ -796,6 +807,107 @@ static void smb347_limit_update(struct smb347_charger *smb)
 	__smb347_limit_update(smb, false);
 }
 
+/*
+ * ef60 end of charge, as the vendor kernel (CONFIG_PANTECH_PMIC_EOC,
+ * qpnp-charger.c check_temperature_worker, EF60S/61K/62L: 97/99 %).
+ *
+ * The chip's automatic recharge is off on this phone (CFG_CHARGE_CONTROL
+ * bit 7, 0x04 = 0xee/0xae in the vendor kernel), so once the charger ends a
+ * charge on its own it does not start again while the cable stays in. The
+ * vendor kernel therefore keeps current termination off while charging and
+ * turns it on only when the fuel gauge reads 99 % or more: the charger then
+ * ends the charge when the current tapers off. When the level has fallen to
+ * 97 % or less, termination goes off again and charging is restarted with the
+ * CMD_A charge-enable bit (0x30 0x81 -> 0x83). Without a power source
+ * termination is turned off (as the vendor kernel does when the cable goes).
+ * Only bit 6 is changed, like the vendor's end_recharging_enable().
+ *
+ * Called with ef60_lock held.
+ */
+#define EF60_EOC_START	97
+#define EF60_EOC_END	99
+
+static int smb347_eoc_set_term(struct smb347_charger *smb, bool term)
+{
+	unsigned int cmd_a;
+	int ret, ret2;
+
+	ret = regmap_read(smb->regmap, CMD_A, &cmd_a);
+	if (ret)
+		return ret;
+	if (!(cmd_a & CMD_A_ALLOW_WRITE)) {
+		ret = regmap_update_bits(smb->regmap, CMD_A, CMD_A_ALLOW_WRITE,
+					 CMD_A_ALLOW_WRITE);
+		if (ret)
+			return ret;
+	}
+
+	ret = regmap_update_bits(smb->regmap, CFG_CHARGE_CONTROL,
+				 CFG_CHARGE_CONTROL_TERM_DISABLED,
+				 term ? 0 : CFG_CHARGE_CONTROL_TERM_DISABLED);
+
+	if (!(cmd_a & CMD_A_ALLOW_WRITE)) {
+		ret2 = regmap_update_bits(smb->regmap, CMD_A, CMD_A_ALLOW_WRITE, 0);
+		if (!ret)
+			ret = ret2;
+	}
+	if (!ret)
+		smb->eoc_term = term;
+
+	return ret;
+}
+
+static void smb347_eoc_update(struct smb347_charger *smb)
+{
+	int level, ret;
+
+	if (!smb->eoc)
+		return;
+
+	if (!smb347_is_ps_online(smb)) {
+		if (smb->eoc_term) {
+			ret = smb347_eoc_set_term(smb, false);
+			if (ret)
+				dev_err(smb->dev, "end of charge: failed to reset termination: %d\n",
+					ret);
+		}
+		return;
+	}
+
+	level = smb347_battery_level(smb);
+	if (level < 0)
+		return;
+
+	if (!smb->eoc_term && level >= EF60_EOC_END) {
+		ret = smb347_eoc_set_term(smb, true);
+		if (ret)
+			dev_err(smb->dev, "end of charge: failed to turn termination on: %d\n",
+				ret);
+		else
+			dev_info(smb->dev, "end of charge: termination on at %d%%\n", level);
+	} else if (smb->eoc_term && level <= EF60_EOC_START) {
+		ret = smb347_eoc_set_term(smb, false);
+		if (ret) {
+			dev_err(smb->dev, "end of charge: failed to turn termination off: %d\n",
+				ret);
+			return;
+		}
+		/* restart a charge the chip may have ended (no automatic recharge) */
+		if (!smb->limit_inhibit && !smb->ef60_inhibit &&
+		    smb->ef60_mode != EF60_PAUSE) {
+			ret = regmap_update_bits(smb->regmap, CMD_A,
+						 CMD_A_CHG_ENABLED, 0);
+			if (!ret)
+				ret = smb347_charging_set(smb, true);
+		}
+		if (ret)
+			dev_err(smb->dev, "end of charge: failed to restart charging: %d\n",
+				ret);
+		else
+			dev_info(smb->dev, "end of charge: recharging at %d%%\n", level);
+	}
+}
+
 static int smb347_limit_set(struct smb347_charger *smb,
 			    enum power_supply_property prop, int val)
 {
@@ -826,6 +938,7 @@ static void smb347_limit_work(struct work_struct *work)
 
 	mutex_lock(&smb->ef60_lock);
 	smb347_limit_update(smb);
+	smb347_eoc_update(smb);
 	mutex_unlock(&smb->ef60_lock);
 
 	__pm_relax(smb->limit_ws);
@@ -840,7 +953,7 @@ static int smb347_limit_notify(struct notifier_block *nb, unsigned long event,
 
 	if (event == PSY_EVENT_PROP_CHANGED &&
 	    psy->desc->type == POWER_SUPPLY_TYPE_BATTERY &&
-	    READ_ONCE(smb->limit_end) < 100)
+	    (READ_ONCE(smb->limit_end) < 100 || READ_ONCE(smb->eoc)))
 		queue_work(system_freezable_power_efficient_wq, &smb->limit_work);
 
 	return NOTIFY_OK;
@@ -885,14 +998,16 @@ static ssize_t ef60_charge_limit_show(struct device *dev,
 				      struct device_attribute *attr, char *buf)
 {
 	struct smb347_charger *smb = dev_get_drvdata(dev);
-	unsigned int cmd_a = 0, stat_c = 0;
+	unsigned int cmd_a = 0, stat_c = 0, ctrl = 0;
 
 	regmap_read(smb->regmap, CMD_A, &cmd_a);
 	regmap_read(smb->regmap, STAT_C, &stat_c);
+	regmap_read(smb->regmap, CFG_CHARGE_CONTROL, &ctrl);
 
-	return sysfs_emit(buf, "start=%d end=%d inhibit=%d battery=%d 30=%02x 3d=%02x\n",
+	return sysfs_emit(buf, "start=%d end=%d inhibit=%d battery=%d 30=%02x 3d=%02x 04=%02x eoc_term=%d\n",
 			  smb->limit_start, smb->limit_end, smb->limit_inhibit,
-			  smb347_battery_level(smb), cmd_a, stat_c);
+			  smb347_battery_level(smb), cmd_a, stat_c, ctrl,
+			  smb->eoc_term);
 }
 static DEVICE_ATTR_RO(ef60_charge_limit);
 
@@ -1735,6 +1850,7 @@ static bool smb347_readable_reg(struct device *dev, unsigned int reg)
 	switch (reg) {
 	case CFG_CHARGE_CURRENT:
 	case CFG_CURRENT_LIMIT:
+	case CFG_CHARGE_CONTROL:
 	case CFG_FLOAT_VOLTAGE:
 	case CFG_STAT:
 	case CFG_PIN:
@@ -2087,6 +2203,7 @@ static int smb347_probe(struct i2c_client *client)
 	struct regulator_config usb_rdev_cfg = {};
 	struct device *dev = &client->dev;
 	struct smb347_charger *smb;
+	unsigned int val;
 	int ret;
 
 	smb = devm_kzalloc(dev, sizeof(*smb), GFP_KERNEL);
@@ -2155,6 +2272,16 @@ static int smb347_probe(struct i2c_client *client)
 	if (IS_ERR(smb->usb_rdev)) {
 		smb347_irq_disable(smb);
 		return PTR_ERR(smb->usb_rdev);
+	}
+
+	/* end of charge: start from the termination setting the chip has */
+	if (!regmap_read(smb->regmap, CFG_CHARGE_CONTROL, &val)) {
+		dev_info(dev, "charge control 0x04 = %02x\n", val);
+		mutex_lock(&smb->ef60_lock);
+		smb->eoc_term = !(val & CFG_CHARGE_CONTROL_TERM_DISABLED);
+		WRITE_ONCE(smb->eoc, true);
+		smb347_eoc_update(smb);
+		mutex_unlock(&smb->ef60_lock);
 	}
 
 	smb->limit_ws = wakeup_source_register(dev, "smb347-limit");
