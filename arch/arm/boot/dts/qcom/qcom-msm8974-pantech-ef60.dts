@@ -1104,6 +1104,13 @@
 	extcon = <&usb_cable>;
 
 	qcom,init-seq = /bits/ 8 <0x1 0x64>;
+
+	/*
+	 * BC1.2 charger type (SDP/CDP/DCP) for the charging policy: stock
+	 * tells a PC port from a wall charger with this PHY's detection block
+	 * (dwc3-msm / msm_otg), not with the SMB347 or the PM8941.
+	 */
+	qcom,charger-detection;
 };
 
 /*
