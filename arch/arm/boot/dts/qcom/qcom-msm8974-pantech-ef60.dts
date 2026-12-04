@@ -366,6 +366,8 @@
 			reg = <0x32>;
 			clock-mode = /bits/ 8 <1>;
 			enable-gpios = <&tlmm 16 GPIO_ACTIVE_HIGH>;
+			/* stock home key RGB fade while booting (leds-lp5523.c) */
+			pantech,boot-rainbow;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			/*

@@ -13,12 +13,15 @@
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/i2c.h>
+#include <linux/init.h>
 #include <linux/leds.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_data/leds-lp55xx.h>
 #include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/workqueue.h>
 
 #include "leds-lp55xx-common.h"
 
@@ -75,6 +78,202 @@
 #define LP5523_ENG_STATUS_MASK		0x07
 
 static int lp5523_init_program_engine(struct lp55xx_chip *chip);
+
+/*
+ * Boot rainbow of the Pantech VEGA Secret UP (ef60) home key, "pantech,boot-rainbow".
+ *
+ * Ported from the stock KitKat kernel (IM-A900S S0223237 boot.img; the code is not in the
+ * published vendor source, it was read from the binary: ef60_boot_led_work, the pattern
+ * tables EF60_BOOT_RAINBOW_PATTERN_1 and the lights HAL control path). The home key has two
+ * RGB LEDs, left (D7 red, D1 green, D2 blue) and right (D8 red, D3 green, D4 blue).
+ *
+ * Every 230 ms the stock driver stops the engines, loads one or two programs into engine 1
+ * (page 0) and engine 2 (page 1) and starts them. Each program is a LED map word, a
+ * mux_map_start to it and one 255-step ramp (step 0.98 ms, so about 250 ms) up or down,
+ * then end: the fade runs in the LP5523 itself. Step 0 lights both reds; steps 1..9 then
+ * repeat, the right LED one step ahead of the left one:
+ * red, yellow, green, cyan, blue, magenta, red ... (one cycle is 9 x 230 ms = 2.07 s).
+ *
+ * The stock driver starts it from probe unless the phone booted into the boot loader's
+ * charging mode, and ends it at the first notification/battery LED command of the lights
+ * HAL (engines off, the six RGB PWMs to 0, the button backlight left alone); a write to
+ * boot_rainbow (init at sys.boot_completed) does the same here.
+ */
+#define LP5523_RAINBOW_STEP_MS		230
+#define LP5523_RAINBOW_LEDS		(BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(6) | BIT(7))
+#define LP5523_RAINBOW_NONE		0xff
+#define LP5523_RUN_ENG1			0x20
+#define LP5523_RUN_ENG2			0x08
+
+/* map, mux_map_start (engine 1 page 0x00, engine 2 page 0x10), ramp 255 up/down, end */
+#define LP5523_RAINBOW_PROG(map, addr, ramp) \
+	{ (map) >> 8, (map) & 0xff, 0x9c, (addr), (ramp), 0xff, 0xc0, 0x00 }
+#define RB_UP1(map)	LP5523_RAINBOW_PROG(map, 0x00, 0x04)
+#define RB_DOWN2(map)	LP5523_RAINBOW_PROG(map, 0x10, 0x05)
+
+static const u8 lp5523_rainbow_prog[][LP55xx_BYTES_PER_PAGE] = {
+	RB_UP1(0x0c0),		/*  0: D7+D8 red up (engine 1) */
+	RB_UP1(0x004),		/*  1: D3 right green up */
+	RB_UP1(0x001),		/*  2: D1 left green up */
+	RB_DOWN2(0x080),	/*  3: D8 right red down (engine 2) */
+	RB_DOWN2(0x040),	/*  4: D7 left red down */
+	RB_UP1(0x008),		/*  5: D4 right blue up */
+	RB_UP1(0x002),		/*  6: D2 left blue up */
+	RB_DOWN2(0x004),	/*  7: D3 right green down */
+	RB_DOWN2(0x001),	/*  8: D1 left green down */
+	RB_UP1(0x080),		/*  9: D8 right red up */
+	RB_UP1(0x040),		/* 10: D7 left red up */
+	RB_DOWN2(0x008),	/* 11: D4 right blue down */
+	RB_DOWN2(0x002),	/* 12: D2 left blue down */
+};
+
+/* program for engine 1 and engine 2 at each step (stock jump table order) */
+static const u8 lp5523_rainbow_step[][2] = {
+	{ 0, LP5523_RAINBOW_NONE },
+	{ 1, LP5523_RAINBOW_NONE },
+	{ 2, 3 },
+	{ LP5523_RAINBOW_NONE, 4 },
+	{ 5, LP5523_RAINBOW_NONE },
+	{ 6, 7 },
+	{ LP5523_RAINBOW_NONE, 8 },
+	{ 9, LP5523_RAINBOW_NONE },
+	{ 10, 11 },
+	{ LP5523_RAINBOW_NONE, 12 },
+};
+
+struct lp5523_rainbow {
+	struct lp55xx_chip *chip;
+	struct delayed_work work;
+	bool on;
+	unsigned int step;
+};
+
+/* one LP5523 per phone carries the home key */
+static struct lp5523_rainbow *lp5523_rainbow;
+
+static int lp5523_rainbow_load(struct lp55xx_chip *chip, enum lp55xx_engine_index idx,
+			       unsigned int prog)
+{
+	chip->engine_idx = idx;
+	lp55xx_load_engine(chip);
+	return i2c_smbus_write_i2c_block_data(chip->cl, LP5523_REG_PROG_MEM,
+					      LP55xx_BYTES_PER_PAGE,
+					      lp5523_rainbow_prog[prog]);
+}
+
+static void lp5523_rainbow_work(struct work_struct *work)
+{
+	struct lp5523_rainbow *rb = container_of(to_delayed_work(work),
+						 struct lp5523_rainbow, work);
+	struct lp55xx_chip *chip = rb->chip;
+	const u8 *s;
+	u8 run = 0;
+	int ret = 0;
+
+	guard(mutex)(&chip->lock);
+
+	if (!rb->on)
+		return;
+
+	s = lp5523_rainbow_step[rb->step];
+	lp55xx_stop_all_engine(chip);
+	if (s[0] != LP5523_RAINBOW_NONE) {
+		ret |= lp5523_rainbow_load(chip, LP55XX_ENGINE_1, s[0]);
+		run |= LP5523_RUN_ENG1;
+	}
+	if (s[1] != LP5523_RAINBOW_NONE) {
+		ret |= lp5523_rainbow_load(chip, LP55XX_ENGINE_2, s[1]);
+		run |= LP5523_RUN_ENG2;
+	}
+	ret |= lp55xx_write(chip, LP5523_REG_ENABLE, LP5523_ENABLE | run);
+	ret |= lp55xx_write(chip, LP5523_REG_OP_MODE, run);
+	if (ret)
+		dev_warn_ratelimited(&chip->cl->dev, "boot rainbow step %u failed\n", rb->step);
+
+	rb->step = rb->step < ARRAY_SIZE(lp5523_rainbow_step) - 1 ? rb->step + 1 : 1;
+	queue_delayed_work(system_power_efficient_wq, &rb->work,
+			   msecs_to_jiffies(LP5523_RAINBOW_STEP_MS));
+}
+
+static void lp5523_rainbow_start(struct lp5523_rainbow *rb)
+{
+	scoped_guard(mutex, &rb->chip->lock) {
+		if (rb->on)
+			return;
+		rb->on = true;
+		rb->step = 0;
+	}
+	queue_delayed_work(system_power_efficient_wq, &rb->work, 0);
+	dev_info(&rb->chip->cl->dev, "boot rainbow on\n");
+}
+
+/* End the rainbow if it is running and @leds (channel bits) touches its LEDs. */
+static void lp5523_rainbow_stop(struct lp55xx_chip *chip, unsigned int leds)
+{
+	struct lp5523_rainbow *rb = lp5523_rainbow;
+	int i;
+
+	if (!rb || rb->chip != chip || !(leds & LP5523_RAINBOW_LEDS) || !READ_ONCE(rb->on))
+		return;
+
+	scoped_guard(mutex, &chip->lock) {
+		if (!rb->on)
+			return;
+		WRITE_ONCE(rb->on, false);
+		lp55xx_stop_all_engine(chip);
+		for (i = 0; i < LP5523_MAX_LEDS; i++)
+			if (LP5523_RAINBOW_LEDS & BIT(i))
+				lp55xx_write(chip, LP5523_REG_LED_PWM_BASE + i, 0);
+	}
+	cancel_delayed_work_sync(&rb->work);
+	dev_info(&chip->cl->dev, "boot rainbow off\n");
+}
+
+static int lp5523_led_brightness(struct lp55xx_led *led)
+{
+	lp5523_rainbow_stop(led->chip, BIT(led->chan_nr));
+	return lp55xx_led_brightness(led);
+}
+
+static int lp5523_multicolor_brightness(struct lp55xx_led *led)
+{
+	unsigned int leds = 0;
+	int i;
+
+	for (i = 0; i < led->mc_cdev.num_colors; i++)
+		leds |= BIT(led->mc_cdev.subled_info[i].channel);
+	lp5523_rainbow_stop(led->chip, leds);
+	return lp55xx_multicolor_brightness(led);
+}
+
+static ssize_t boot_rainbow_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
+{
+	struct lp5523_rainbow *rb = lp5523_rainbow;
+
+	return sysfs_emit(buf, "%d\n", rb && rb->chip->cl == to_i2c_client(dev) &&
+			  READ_ONCE(rb->on));
+}
+
+static ssize_t boot_rainbow_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t len)
+{
+	struct lp5523_rainbow *rb = lp5523_rainbow;
+	bool on;
+	int ret;
+
+	ret = kstrtobool(buf, &on);
+	if (ret)
+		return ret;
+	if (!rb || rb->chip->cl != to_i2c_client(dev))
+		return -ENODEV;
+	if (on)
+		lp5523_rainbow_start(rb);
+	else
+		lp5523_rainbow_stop(rb->chip, LP5523_RAINBOW_LEDS);
+	return len;
+}
+static DEVICE_ATTR_RW(boot_rainbow);
 
 static int lp5523_post_init_device(struct lp55xx_chip *chip)
 {
@@ -292,6 +491,7 @@ static struct attribute *lp5523_attributes[] = {
 	&dev_attr_master_fader2.attr,
 	&dev_attr_master_fader3.attr,
 	&dev_attr_master_fader_leds.attr,
+	&dev_attr_boot_rainbow.attr,
 	NULL,
 };
 
@@ -337,8 +537,8 @@ static struct lp55xx_device_config lp5523_cfg = {
 	.pages_per_engine   = LP5523_PAGES_PER_ENGINE,
 	.max_channel  = LP5523_MAX_LEDS,
 	.post_init_device   = lp5523_post_init_device,
-	.brightness_fn      = lp55xx_led_brightness,
-	.multicolor_brightness_fn = lp55xx_multicolor_brightness,
+	.brightness_fn      = lp5523_led_brightness,
+	.multicolor_brightness_fn = lp5523_multicolor_brightness,
 	.set_led_current    = lp55xx_set_led_current,
 	.firmware_cb        = lp55xx_firmware_loaded_cb,
 	.run_engine         = lp5523_run_engine,
@@ -361,13 +561,52 @@ static const struct of_device_id of_lp5523_leds_match[] = {
 
 MODULE_DEVICE_TABLE(of, of_lp5523_leds_match);
 
+static int lp5523_probe(struct i2c_client *client)
+{
+	struct lp5523_rainbow *rb;
+	struct lp55xx_led *led;
+	int ret;
+
+	ret = lp55xx_probe(client);
+	if (ret)
+		return ret;
+
+	if (!of_property_read_bool(client->dev.of_node, "pantech,boot-rainbow") || lp5523_rainbow)
+		return 0;
+	/* the boot loader's charging mode shows no boot rainbow (stock) */
+	if (strstr(saved_command_line, "androidboot.mode=charger"))
+		return 0;
+
+	rb = devm_kzalloc(&client->dev, sizeof(*rb), GFP_KERNEL);
+	if (!rb)
+		return 0;
+	led = i2c_get_clientdata(client);
+	rb->chip = led->chip;
+	INIT_DELAYED_WORK(&rb->work, lp5523_rainbow_work);
+	lp5523_rainbow = rb;
+	lp5523_rainbow_start(rb);
+	return 0;
+}
+
+static void lp5523_remove(struct i2c_client *client)
+{
+	struct lp55xx_led *led = i2c_get_clientdata(client);
+	struct lp5523_rainbow *rb = lp5523_rainbow;
+
+	if (rb && rb->chip == led->chip) {
+		lp5523_rainbow_stop(rb->chip, LP5523_RAINBOW_LEDS);
+		lp5523_rainbow = NULL;
+	}
+	lp55xx_remove(client);
+}
+
 static struct i2c_driver lp5523_driver = {
 	.driver = {
 		.name	= "lp5523x",
 		.of_match_table = of_lp5523_leds_match,
 	},
-	.probe		= lp55xx_probe,
-	.remove		= lp55xx_remove,
+	.probe		= lp5523_probe,
+	.remove		= lp5523_remove,
 	.id_table	= lp5523_id,
 };
 
