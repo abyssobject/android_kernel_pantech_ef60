@@ -99,6 +99,13 @@ static int lp5523_init_program_engine(struct lp55xx_chip *chip);
  * is up; here init ends it at sys.boot_completed through boot_rainbow (engines off, the
  * six RGB PWMs to 0, the button backlight left alone). Brightness the lights HAL sets on
  * the RGB channels meanwhile (battery LED) is kept and applied when the rainbow ends.
+ *
+ * In the boot loader's charging mode the stock driver instead "breathes" both reds
+ * (OFFLINE_CHARGER ... LED DIMMING ON): RGB PWMs to 0, logarithmic dimming on the six RGB
+ * channels, both reds to 31, one engine 1 program that ramps them 31 -> 255 -> 31 (224 steps
+ * of 7.35 ms, 156 ms pauses, about 3.6 s per breath) for ever, green D1/D3 current to 2.0 mA.
+ * Nothing in the charging mode turns it off, so it also stays on while the charger screen is
+ * on (asked for by the user; the stock phone turned the LED off then).
  */
 #define LP5523_RAINBOW_STEP_MS		230
 #define LP5523_RAINBOW_LEDS		(BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(6) | BIT(7))
@@ -142,11 +149,21 @@ static const u8 lp5523_rainbow_step[][2] = {
 	{ LP5523_RAINBOW_NONE, 12 },
 };
 
+/* stock DIMMING_RED_CHARGING: map D7+D8, ramp up 224, wait, ramp down 224, wait, loop */
+static const u8 lp5523_charging_prog[LP55xx_BYTES_PER_PAGE] = {
+	0x00, 0xc0, 0x9c, 0x00, 0x1e, 0xe0, 0x54, 0x00,
+	0x1f, 0xe0, 0x54, 0x00, 0xa0, 0x02, 0x00, 0x00,
+};
+#define LP5523_CHARGING_START_PWM	31
+#define LP5523_CHARGING_GREEN_CUR	20	/* 2.0 mA on D1 and D3 */
+#define LP5523_LED_CTRL_LOG		0x20
+
 struct lp5523_rainbow {
 	struct lp55xx_chip *chip;
 	struct lp55xx_led *leds;
 	struct delayed_work work;
 	bool on;
+	bool charging;		/* charging-mode breathing instead of the boot rainbow */
 	unsigned int step;
 };
 
@@ -154,13 +171,35 @@ struct lp5523_rainbow {
 static struct lp5523_rainbow *lp5523_rainbow;
 
 static int lp5523_rainbow_load(struct lp55xx_chip *chip, enum lp55xx_engine_index idx,
-			       unsigned int prog)
+			       const u8 *prog)
 {
 	chip->engine_idx = idx;
 	lp55xx_load_engine(chip);
 	return i2c_smbus_write_i2c_block_data(chip->cl, LP5523_REG_PROG_MEM,
-					      LP55xx_BYTES_PER_PAGE,
-					      lp5523_rainbow_prog[prog]);
+					      LP55xx_BYTES_PER_PAGE, prog);
+}
+
+/* chip->lock held: the stock charging-mode sequence */
+static int lp5523_charging_run(struct lp55xx_chip *chip)
+{
+	int i, ret = 0;
+
+	lp55xx_stop_all_engine(chip);
+	for (i = 0; i < LP5523_MAX_LEDS; i++)
+		if (LP5523_RAINBOW_LEDS & BIT(i))
+			ret |= lp55xx_write(chip, LP5523_REG_LED_PWM_BASE + i, 0);
+	for (i = 0; i < LP5523_MAX_LEDS; i++)
+		if (LP5523_RAINBOW_LEDS & BIT(i))
+			ret |= lp55xx_write(chip, LP5523_REG_LED_CTRL_BASE + i,
+					    LP5523_LED_CTRL_LOG);
+	ret |= lp55xx_write(chip, LP5523_REG_LED_PWM_BASE + 6, LP5523_CHARGING_START_PWM);
+	ret |= lp55xx_write(chip, LP5523_REG_LED_PWM_BASE + 7, LP5523_CHARGING_START_PWM);
+	ret |= lp5523_rainbow_load(chip, LP55XX_ENGINE_1, lp5523_charging_prog);
+	ret |= lp55xx_write(chip, LP5523_REG_ENABLE, LP5523_ENABLE | LP5523_RUN_ENG1);
+	ret |= lp55xx_write(chip, LP5523_REG_OP_MODE, LP5523_RUN_ENG1);
+	ret |= lp55xx_write(chip, LP5523_REG_LED_CURRENT_BASE + 0, LP5523_CHARGING_GREEN_CUR);
+	ret |= lp55xx_write(chip, LP5523_REG_LED_CURRENT_BASE + 2, LP5523_CHARGING_GREEN_CUR);
+	return ret;
 }
 
 static void lp5523_rainbow_work(struct work_struct *work)
@@ -174,17 +213,17 @@ static void lp5523_rainbow_work(struct work_struct *work)
 
 	guard(mutex)(&chip->lock);
 
-	if (!rb->on)
+	if (!rb->on || rb->charging)
 		return;
 
 	s = lp5523_rainbow_step[rb->step];
 	lp55xx_stop_all_engine(chip);
 	if (s[0] != LP5523_RAINBOW_NONE) {
-		ret |= lp5523_rainbow_load(chip, LP55XX_ENGINE_1, s[0]);
+		ret |= lp5523_rainbow_load(chip, LP55XX_ENGINE_1, lp5523_rainbow_prog[s[0]]);
 		run |= LP5523_RUN_ENG1;
 	}
 	if (s[1] != LP5523_RAINBOW_NONE) {
-		ret |= lp5523_rainbow_load(chip, LP55XX_ENGINE_2, s[1]);
+		ret |= lp5523_rainbow_load(chip, LP55XX_ENGINE_2, lp5523_rainbow_prog[s[1]]);
 		run |= LP5523_RUN_ENG2;
 	}
 	ret |= lp55xx_write(chip, LP5523_REG_ENABLE, LP5523_ENABLE | run);
@@ -203,10 +242,27 @@ static void lp5523_rainbow_start(struct lp5523_rainbow *rb)
 		if (rb->on)
 			return;
 		rb->on = true;
+		rb->charging = false;
 		rb->step = 0;
 	}
 	queue_delayed_work(system_power_efficient_wq, &rb->work, 0);
 	dev_info(&rb->chip->cl->dev, "boot rainbow on\n");
+}
+
+static void lp5523_charging_start(struct lp5523_rainbow *rb)
+{
+	int ret = 0;
+
+	scoped_guard(mutex, &rb->chip->lock) {
+		if (rb->on)
+			return;
+		rb->on = true;
+		rb->charging = true;
+		ret = lp5523_charging_run(rb->chip);
+	}
+	if (ret)
+		dev_warn(&rb->chip->cl->dev, "charging LED: register write failed\n");
+	dev_info(&rb->chip->cl->dev, "charging LED dimming on\n");
 }
 
 /* chip->lock held: true while the rainbow owns one of the channels in @leds */
@@ -232,6 +288,15 @@ static void lp5523_rainbow_stop(struct lp5523_rainbow *rb)
 		for (i = 0; i < LP5523_MAX_LEDS; i++)
 			if (LP5523_RAINBOW_LEDS & BIT(i))
 				lp55xx_write(chip, LP5523_REG_LED_PWM_BASE + i, 0);
+		if (rb->charging) {
+			/* back to linear dimming and the device tree currents */
+			for (i = 0; i < LP5523_MAX_LEDS; i++)
+				if (LP5523_RAINBOW_LEDS & BIT(i))
+					lp55xx_write(chip, LP5523_REG_LED_CTRL_BASE + i, 0);
+			for (i = 0, led = rb->leds; i < chip->num_leds; i++, led++)
+				lp55xx_write(chip, LP5523_REG_LED_CURRENT_BASE + led->chan_nr,
+					     led->led_current);
+		}
 		for (i = 0, led = rb->leds; i < chip->num_leds; i++, led++) {
 			if (led->mc_cdev.num_colors) {
 				for (j = 0; j < led->mc_cdev.num_colors; j++)
@@ -246,7 +311,7 @@ static void lp5523_rainbow_stop(struct lp5523_rainbow *rb)
 		}
 	}
 	cancel_delayed_work_sync(&rb->work);
-	dev_info(&chip->cl->dev, "boot rainbow off\n");
+	dev_info(&chip->cl->dev, "%s off\n", rb->charging ? "charging LED dimming" : "boot rainbow");
 }
 
 /*
@@ -283,17 +348,17 @@ static int lp5523_multicolor_brightness(struct lp55xx_led *led)
 	return ret;
 }
 
-static ssize_t boot_rainbow_show(struct device *dev, struct device_attribute *attr,
-				 char *buf)
+static ssize_t lp5523_effect_show(struct device *dev, char *buf, bool charging)
 {
 	struct lp5523_rainbow *rb = lp5523_rainbow;
 
 	return sysfs_emit(buf, "%d\n", rb && rb->chip->cl == to_i2c_client(dev) &&
-			  READ_ONCE(rb->on));
+			  READ_ONCE(rb->on) && READ_ONCE(rb->charging) == charging);
 }
 
-static ssize_t boot_rainbow_store(struct device *dev, struct device_attribute *attr,
-				  const char *buf, size_t len)
+/* 1 = start this effect (ending the other one), 0 = end it if it is the one running */
+static ssize_t lp5523_effect_store(struct device *dev, const char *buf, size_t len,
+				   bool charging)
 {
 	struct lp5523_rainbow *rb = lp5523_rainbow;
 	bool on;
@@ -304,13 +369,40 @@ static ssize_t boot_rainbow_store(struct device *dev, struct device_attribute *a
 		return ret;
 	if (!rb || rb->chip->cl != to_i2c_client(dev))
 		return -ENODEV;
-	if (on)
-		lp5523_rainbow_start(rb);
-	else
+	if (READ_ONCE(rb->on) && (on || READ_ONCE(rb->charging) == charging))
 		lp5523_rainbow_stop(rb);
+	if (on && charging)
+		lp5523_charging_start(rb);
+	else if (on)
+		lp5523_rainbow_start(rb);
 	return len;
 }
+
+static ssize_t boot_rainbow_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
+{
+	return lp5523_effect_show(dev, buf, false);
+}
+
+static ssize_t boot_rainbow_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t len)
+{
+	return lp5523_effect_store(dev, buf, len, false);
+}
 static DEVICE_ATTR_RW(boot_rainbow);
+
+static ssize_t charging_led_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
+{
+	return lp5523_effect_show(dev, buf, true);
+}
+
+static ssize_t charging_led_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t len)
+{
+	return lp5523_effect_store(dev, buf, len, true);
+}
+static DEVICE_ATTR_RW(charging_led);
 
 static int lp5523_post_init_device(struct lp55xx_chip *chip)
 {
@@ -529,6 +621,7 @@ static struct attribute *lp5523_attributes[] = {
 	&dev_attr_master_fader3.attr,
 	&dev_attr_master_fader_leds.attr,
 	&dev_attr_boot_rainbow.attr,
+	&dev_attr_charging_led.attr,
 	NULL,
 };
 
@@ -610,9 +703,6 @@ static int lp5523_probe(struct i2c_client *client)
 
 	if (!of_property_read_bool(client->dev.of_node, "pantech,boot-rainbow") || lp5523_rainbow)
 		return 0;
-	/* the boot loader's charging mode shows no boot rainbow (stock) */
-	if (strstr(saved_command_line, "androidboot.mode=charger"))
-		return 0;
 
 	rb = devm_kzalloc(&client->dev, sizeof(*rb), GFP_KERNEL);
 	if (!rb)
@@ -622,7 +712,11 @@ static int lp5523_probe(struct i2c_client *client)
 	rb->leds = led;
 	INIT_DELAYED_WORK(&rb->work, lp5523_rainbow_work);
 	lp5523_rainbow = rb;
-	lp5523_rainbow_start(rb);
+	/* the boot loader's charging mode breathes red instead of the rainbow (stock) */
+	if (strstr(saved_command_line, "androidboot.mode=charger"))
+		lp5523_charging_start(rb);
+	else
+		lp5523_rainbow_start(rb);
 	return 0;
 }
 
