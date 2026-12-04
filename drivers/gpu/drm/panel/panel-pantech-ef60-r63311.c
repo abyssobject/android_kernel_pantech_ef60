@@ -49,7 +49,25 @@ struct ef60_r63311 {
 	bool splash_on;		/* LK left the panel initialised and lit */
 	bool powered;		/* panel supplies on and initialised */
 	bool off_sent;		/* display-off/sleep-in already sent in disable() */
+	ktime_t bl_ready;	/* brightness commands are kept from this time on */
+	struct delayed_work bl_work;	/* applies a level requested before bl_ready */
 };
+
+/*
+ * After a panel power-on (on-sequence, sleep-out, video start) the R63311
+ * drops brightness commands for its first frames: they are accepted (no DSI
+ * error) but the panel ends at the on-sequence value (0x6e). Measured with
+ * the panel's 0x52 read-back 1 s later, power key off/on, level 10: sent
+ * complete 33 ms after the video started -> 92 (= 0x6e), 66 ms -> 10,
+ * 100 ms -> 10; HS or LP transfer made no difference. Android writes the
+ * user's level about 8 ms after the start. The stock kernel did not see this:
+ * mdss_fb kept the level (unset_bl_level) until the first frame had been
+ * committed. A level asked for earlier is kept and written at bl_ready, with
+ * BL_EN still low until then. With the level held back to 2, 3 or 4 frames
+ * after the video start the panel kept it every time (read-back = level);
+ * 4 frames is twice the shortest window seen working.
+ */
+#define EF60_BL_STARTUP_FRAMES	4
 
 static inline struct ef60_r63311 *to_ef60(struct drm_panel *panel)
 {
@@ -149,6 +167,7 @@ static int ef60_prepare(struct drm_panel *panel)
 		 * the first non-zero brightness after the panel is on).
 		 */
 		ctx->powered = true;
+		ctx->bl_ready = 0;	/* initialised long ago by the bootloader */
 		dev_info(dev, "ef60 panel: keeping the bootloader (splash) panel state\n");
 		return 0;
 	}
@@ -194,6 +213,7 @@ static int ef60_prepare(struct drm_panel *panel)
 	 * is never lit without a picture.
 	 */
 	ctx->powered = true;
+	ctx->bl_ready = KTIME_MAX;	/* until the video runs: see ef60_enable() */
 	return 0;
 
 err_reset:
@@ -219,10 +239,34 @@ err_sw:
  * before the host stops the video, as the stock driver sends its off commands
  * (MDSS_EVENT_BLANK) before the timing engine is turned off.
  */
+static const struct drm_display_mode ef60_mode;
+
+/* the host runs the video stream now (drm_panel_enable() follows the encoder enable) */
+static int ef60_enable(struct drm_panel *panel)
+{
+	struct ef60_r63311 *ctx = to_ef60(panel);
+	const struct drm_display_mode *m = &ef60_mode;
+	u32 frame_us = DIV_ROUND_UP(m->htotal * m->vtotal, m->clock / 1000);
+
+	if (ctx->bl_ready == KTIME_MAX)
+		ctx->bl_ready = ktime_add_us(ktime_get(), (u64)frame_us * EF60_BL_STARTUP_FRAMES);
+	return 0;
+}
+
+static void ef60_bl_work(struct work_struct *work)
+{
+	struct ef60_r63311 *ctx = container_of(to_delayed_work(work), struct ef60_r63311,
+					       bl_work);
+
+	/* the level asked for now (the backlight device holds it), not a remembered one */
+	backlight_update_status(ctx->panel.backlight);
+}
+
 static int ef60_disable(struct drm_panel *panel)
 {
 	struct ef60_r63311 *ctx = to_ef60(panel);
 
+	cancel_delayed_work_sync(&ctx->bl_work);
 	if (!ctx->powered || ctx->off_sent)
 		return 0;
 	if (ctx->bl_en_gpio)
@@ -236,6 +280,7 @@ static int ef60_unprepare(struct drm_panel *panel)
 {
 	struct ef60_r63311 *ctx = to_ef60(panel);
 
+	cancel_delayed_work_sync(&ctx->bl_work);
 	ctx->powered = false;
 	gpiod_direction_output(ctx->bl_en_gpio, 0);
 	if (!ctx->off_sent)
@@ -279,6 +324,7 @@ static int ef60_get_modes(struct drm_panel *panel, struct drm_connector *connect
 
 static const struct drm_panel_funcs ef60_panel_funcs = {
 	.prepare = ef60_prepare,
+	.enable = ef60_enable,
 	.disable = ef60_disable,
 	.unprepare = ef60_unprepare,
 	.get_modes = ef60_get_modes,
@@ -305,10 +351,22 @@ static int ef60_bl_update_status(struct backlight_device *bl)
 		return 0;
 	}
 
+	/* panel still starting up: write this level when it keeps it (see bl_ready) */
+	if (ktime_before(ktime_get(), ctx->bl_ready)) {
+		if (ctx->bl_ready != KTIME_MAX)
+			mod_delayed_work(system_wq, &ctx->bl_work,
+					 usecs_to_jiffies(ktime_us_delta(ctx->bl_ready,
+									 ktime_get())) + 1);
+		return 0;
+	}
+
 	/*
 	 * Level first, then BL_EN: after a panel power-on the brightness
 	 * register still holds the on-sequence value (0x6e), which would be
 	 * shown for the length of this command if BL_EN came up first.
+	 * (The DD change of 9da882055 was right but not the whole fix: with a
+	 * screen off/on by key events Android's level came 167 ms after the
+	 * start and was kept, with the power key it comes 8 ms after.)
 	 */
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
@@ -489,6 +547,7 @@ static int ef60_probe(struct mipi_dsi_device *dsi)
 			  MIPI_DSI_CLOCK_NON_CONTINUOUS;
 
 	ctx->panel.prepare_prev_first = true;
+	INIT_DELAYED_WORK(&ctx->bl_work, ef60_bl_work);
 
 	ctx->panel.backlight = ef60_create_backlight(dsi);
 	if (IS_ERR(ctx->panel.backlight))
