@@ -1165,3 +1165,67 @@
 &tlmm {
 	wakeup-parent = <&mpm>;
 };
+
+/*
+ * Rear swipe fingerprint sensor FPC1080 on BLSP2 QUP2 (stock "spi_8: spi@f9964000",
+ * same registers as blsp2_i2c2, which is unused here). Stock wiring: MOSI/MISO/CS/CLK
+ * gpio45-48 (function 1, 8 mA, no pull), supply switch gpio23, RST gpio76,
+ * IRQ gpio77 (input, pull-down). 9.6 MHz is the XO rate of the QUP clock table
+ * closest to the stock 12 MHz request.
+ */
+/delete-node/ &blsp2_i2c2;
+
+&soc {
+	blsp2_spi2: spi@f9964000 {
+		compatible = "qcom,spi-qup-v2.1.1";
+		reg = <0xf9964000 0x1000>;
+		interrupts = <GIC_SPI 102 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&gcc GCC_BLSP2_QUP2_SPI_APPS_CLK>, <&gcc GCC_BLSP2_AHB_CLK>;
+		clock-names = "core", "iface";
+		pinctrl-names = "default";
+		pinctrl-0 = <&fp_spi_default>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		fingerprint@0 {
+			compatible = "fpc,fpc1080";
+			reg = <0>;
+			spi-max-frequency = <9600000>;
+			power-gpios = <&tlmm 23 GPIO_ACTIVE_HIGH>;
+			reset-gpios = <&tlmm 76 GPIO_ACTIVE_LOW>;
+			irq-gpios = <&tlmm 77 GPIO_ACTIVE_HIGH>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&fp_power_default>, <&fp_reset_default>, <&fp_irq_default>;
+		};
+	};
+};
+
+&tlmm {
+	fp_spi_default: fp-spi-default-state {
+		pins = "gpio45", "gpio46", "gpio47", "gpio48";
+		function = "blsp_spi8";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	fp_power_default: fp-power-default-state {
+		pins = "gpio23";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	fp_reset_default: fp-reset-default-state {
+		pins = "gpio76";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	fp_irq_default: fp-irq-default-state {
+		pins = "gpio77";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+};

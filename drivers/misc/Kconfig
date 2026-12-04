@@ -585,6 +585,14 @@ source "drivers/misc/mchp_pci1xxxx/Kconfig"
 source "drivers/misc/keba/Kconfig"
 source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
+config FPC1080
+	tristate "FPC1080 swipe fingerprint sensor"
+	depends on SPI && GPIOLIB
+	help
+	  Driver for the Fingerprint Cards FPC1080 swipe fingerprint
+	  sensor on SPI (Pantech IM-A900). It exposes /dev/fpc1080 that
+	  delivers the image frames of one swipe to the fingerprint HAL.
+
 source "drivers/misc/issei/Kconfig"
 config UID_SYS_STATS
 	bool "Per-UID statistics"
