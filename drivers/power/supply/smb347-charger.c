@@ -8,6 +8,7 @@
  *          Mika Westerberg <mika.westerberg@linux.intel.com>
  */
 
+#include <linux/alarmtimer.h>
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/kernel.h>
@@ -238,6 +239,19 @@ struct smb347_charger {
 	unsigned int		ef60_boot_charge_current;
 	unsigned int		ef60_boot_current_limit;
 	struct delayed_work	ef60_poll;
+
+	/*
+	 * Charging limit (charge_control_{start,end}_threshold), under ef60_lock.
+	 * limit_inhibit: the battery reached limit_end on this power source and
+	 * charging stays off until it falls below limit_start.
+	 */
+	int			limit_start;
+	int			limit_end;
+	bool			limit_inhibit;
+	struct notifier_block	limit_nb;
+	struct work_struct	limit_work;
+	struct alarm		limit_alarm;
+	struct wakeup_source	*limit_ws;
 };
 
 enum smb_charger_chipid {
@@ -396,6 +410,10 @@ static int smb347_charging_set(struct smb347_charger *smb, bool enable)
 	if (enable && smb->ef60_inhibit)
 		enable = false;
 
+	/* the battery is at the user's charging limit: stay disabled */
+	if (enable && smb->limit_inhibit)
+		enable = false;
+
 	return regmap_update_bits(smb->regmap, CMD_A, CMD_A_CHG_ENABLED,
 				  enable ? CMD_A_CHG_ENABLED : 0);
 }
@@ -411,6 +429,7 @@ static inline int smb347_charging_disable(struct smb347_charger *smb)
 }
 
 static void smb347_ef60_power_removed(struct smb347_charger *smb);
+static void smb347_limit_update(struct smb347_charger *smb);
 
 static int smb347_start_stop_charging(struct smb347_charger *smb)
 {
@@ -418,6 +437,11 @@ static int smb347_start_stop_charging(struct smb347_charger *smb)
 
 	if (!smb347_is_ps_online(smb))
 		smb347_ef60_power_removed(smb);
+
+	mutex_lock(&smb->ef60_lock);
+
+	/* the charging limit for the new power source state */
+	smb347_limit_update(smb);
 
 	/*
 	 * Depending on whether valid power source is connected or not, we
@@ -433,6 +457,8 @@ static int smb347_start_stop_charging(struct smb347_charger *smb)
 		if (ret < 0)
 			dev_err(smb->dev, "failed to disable charging\n");
 	}
+
+	mutex_unlock(&smb->ef60_lock);
 
 	return ret;
 }
@@ -632,8 +658,247 @@ static ssize_t ef60_charge_mode_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(ef60_charge_mode);
 
+/*
+ * Charging limit.
+ *
+ * The standard charge_control_end_threshold / charge_control_start_threshold
+ * properties (percent) of the charger power supplies: when the battery this
+ * charger supplies reaches limit_end, charging is turned off with the same
+ * CMD_A charge-enable bit the vendor kernel and the ef60 states use, and it
+ * stays off until the battery falls below limit_start. Nothing else is
+ * touched: the input current limit, the float voltage, the charge current and
+ * the chip's own temperature and safety settings stay as they are, and the
+ * power source still feeds the phone. The SMB347 has no separate system path,
+ * so with charging off the phone runs from the battery and the charger only
+ * supplies what is not drawn from it; it is not a bypass. limit_end = 100
+ * (the default) is no limit.
+ *
+ * The battery level comes from the fuel gauge (the power supply this charger
+ * is a supplier of, MAX17058): every change it reports is looked at. The
+ * MAX17058 alert line is not wired on this board, so during suspend nothing
+ * would report the level while charging; while charging towards a limit the
+ * driver wakes the system every SMB347_LIMIT_CHECK_SEC to look. At most
+ * 2 A (the ef60 ac-normal fast charge current) that is under 17 mAh, less
+ * than 1 % of the 2600 mAh battery.
+ *
+ * The limit is not kept across a power off: on shutdown and reboot charging
+ * is turned back on, so the bootloader's off-mode charging and the next boot
+ * start with the normal charging policy until Android sets the limit again.
+ */
+#define SMB347_LIMIT_CHECK_SEC	30
+
+struct smb347_battery_level {
+	struct smb347_charger *smb;
+	int capacity;
+};
+
+static bool smb347_supplies(struct smb347_charger *smb, struct power_supply *psy)
+{
+	int i;
+
+	for (i = 0; i < psy->num_supplies; i++) {
+		if (smb->usb && !strcmp(psy->supplied_from[i], smb->usb->desc->name))
+			return true;
+		if (smb->mains && !strcmp(psy->supplied_from[i], smb->mains->desc->name))
+			return true;
+	}
+
+	return false;
+}
+
+static int smb347_read_battery_level(struct power_supply *psy, void *data)
+{
+	struct smb347_battery_level *l = data;
+	union power_supply_propval val;
+
+	if (psy->desc->type != POWER_SUPPLY_TYPE_BATTERY ||
+	    !smb347_supplies(l->smb, psy))
+		return 0;
+
+	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_CAPACITY, &val))
+		l->capacity = -EIO;
+	else
+		l->capacity = val.intval;
+
+	return 1;
+}
+
+static int smb347_battery_level(struct smb347_charger *smb)
+{
+	struct smb347_battery_level l = { .smb = smb, .capacity = -ENODEV };
+
+	power_supply_for_each_psy(&l, smb347_read_battery_level);
+
+	return l.capacity;
+}
+
+/*
+ * Called with ef60_lock held. @fresh: a new limit, judge the level against
+ * limit_end alone (no hysteresis from the previous limit).
+ */
+static void __smb347_limit_update(struct smb347_charger *smb, bool fresh)
+{
+	bool online = smb347_is_ps_online(smb);
+	bool inhibit = smb->limit_inhibit;
+	int level = -ENODATA;
+	int ret = 0;
+
+	if (!online || smb->limit_end >= 100) {
+		inhibit = false;
+	} else {
+		level = smb347_battery_level(smb);
+		if (level < 0)
+			dev_warn_ratelimited(smb->dev,
+					     "charging limit: no battery level (%d)\n",
+					     level);
+		else if (level >= smb->limit_end)
+			inhibit = true;
+		else if (fresh || level < min(smb->limit_start, smb->limit_end))
+			inhibit = false;
+	}
+
+	if (inhibit == smb->limit_inhibit)
+		return;
+
+	smb->limit_inhibit = inhibit;
+	if (online) {
+		if (inhibit)
+			ret = smb347_charging_set(smb, false);
+		else if (smb->ef60_mode != EF60_PAUSE && !smb->ef60_inhibit)
+			ret = smb347_charging_set(smb, true);
+	}
+	if (ret) {
+		/* try again on the next battery level report */
+		smb->limit_inhibit = !inhibit;
+		dev_err(smb->dev, "charging limit: failed to turn charging %s: %d\n",
+			inhibit ? "off" : "on", ret);
+		return;
+	}
+
+	if (inhibit)
+		dev_info(smb->dev, "charging limit: off at %d%% (limit %d%%)\n",
+			 level, smb->limit_end);
+	else if (level >= 0)
+		dev_info(smb->dev, "charging limit: on again at %d%% (limit %d%%/%d%%)\n",
+			 level, smb->limit_start, smb->limit_end);
+	else
+		dev_info(smb->dev, "charging limit: removed (limit %d%%, online %d)\n",
+			 smb->limit_end, online);
+
+	if (smb->use_mains)
+		power_supply_changed(smb->mains);
+	if (smb->use_usb)
+		power_supply_changed(smb->usb);
+}
+
+static void smb347_limit_update(struct smb347_charger *smb)
+{
+	__smb347_limit_update(smb, false);
+}
+
+static int smb347_limit_set(struct smb347_charger *smb,
+			    enum power_supply_property prop, int val)
+{
+	if (val < 0 || val > 100)
+		return -EINVAL;
+	/* only the CMD_A charge-enable bit can stop charging here */
+	if (smb->enable_control != SMB3XX_CHG_ENABLE_SW)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&smb->ef60_lock);
+	if (prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD) {
+		smb->limit_start = val;
+		__smb347_limit_update(smb, false);
+	} else {
+		smb->limit_end = val;
+		/* a new limit: judge the battery level against it afresh */
+		__smb347_limit_update(smb, true);
+	}
+	mutex_unlock(&smb->ef60_lock);
+
+	return 0;
+}
+
+static void smb347_limit_work(struct work_struct *work)
+{
+	struct smb347_charger *smb = container_of(work, struct smb347_charger,
+						  limit_work);
+
+	mutex_lock(&smb->ef60_lock);
+	smb347_limit_update(smb);
+	mutex_unlock(&smb->ef60_lock);
+
+	__pm_relax(smb->limit_ws);
+}
+
+static int smb347_limit_notify(struct notifier_block *nb, unsigned long event,
+			       void *data)
+{
+	struct smb347_charger *smb = container_of(nb, struct smb347_charger,
+						  limit_nb);
+	struct power_supply *psy = data;
+
+	if (event == PSY_EVENT_PROP_CHANGED &&
+	    psy->desc->type == POWER_SUPPLY_TYPE_BATTERY &&
+	    READ_ONCE(smb->limit_end) < 100)
+		queue_work(system_freezable_power_efficient_wq, &smb->limit_work);
+
+	return NOTIFY_OK;
+}
+
+static void smb347_limit_alarm(struct alarm *alarm, ktime_t now)
+{
+	struct smb347_charger *smb = container_of(alarm, struct smb347_charger,
+						  limit_alarm);
+
+	/* held until smb347_limit_work has looked at the battery level */
+	__pm_stay_awake(smb->limit_ws);
+	queue_work(system_freezable_power_efficient_wq, &smb->limit_work);
+}
+
+static int smb347_suspend(struct device *dev)
+{
+	struct smb347_charger *smb = dev_get_drvdata(dev);
+
+	/* charging towards a limit: look at the battery level while asleep */
+	if (READ_ONCE(smb->limit_end) < 100 && smb347_is_ps_online(smb) &&
+	    !smb->limit_inhibit && !smb->ef60_inhibit &&
+	    smb->ef60_mode != EF60_PAUSE)
+		alarm_start_timer(&smb->limit_alarm,
+				  ktime_set(SMB347_LIMIT_CHECK_SEC, 0), true);
+
+	return 0;
+}
+
+static int smb347_resume(struct device *dev)
+{
+	struct smb347_charger *smb = dev_get_drvdata(dev);
+
+	alarm_try_to_cancel(&smb->limit_alarm);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(smb347_pm_ops, smb347_suspend, smb347_resume);
+
+static ssize_t ef60_charge_limit_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct smb347_charger *smb = dev_get_drvdata(dev);
+	unsigned int cmd_a = 0, stat_c = 0;
+
+	regmap_read(smb->regmap, CMD_A, &cmd_a);
+	regmap_read(smb->regmap, STAT_C, &stat_c);
+
+	return sysfs_emit(buf, "start=%d end=%d inhibit=%d battery=%d 30=%02x 3d=%02x\n",
+			  smb->limit_start, smb->limit_end, smb->limit_inhibit,
+			  smb347_battery_level(smb), cmd_a, stat_c);
+}
+static DEVICE_ATTR_RO(ef60_charge_limit);
+
 static struct attribute *smb347_ef60_attrs[] = {
 	&dev_attr_ef60_charge_mode.attr,
+	&dev_attr_ef60_charge_limit.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(smb347_ef60);
@@ -1278,6 +1543,10 @@ static int smb347_get_charging_status(struct smb347_charger *smb,
 			return POWER_SUPPLY_STATUS_DISCHARGING;
 	}
 
+	/* stopped at the charging limit (STAT_C may still show "terminated") */
+	if (smb->limit_inhibit)
+		return POWER_SUPPLY_STATUS_NOT_CHARGING;
+
 	ret = regmap_read(smb->regmap, STAT_C, &val);
 	if (ret < 0)
 		return ret;
@@ -1377,11 +1646,41 @@ static int smb347_get_property_locked(struct power_supply *psy,
 		val->intval = ret;
 		break;
 
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		val->intval = READ_ONCE(smb->limit_start);
+		break;
+
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		val->intval = READ_ONCE(smb->limit_end);
+		break;
+
 	default:
 		return -EINVAL;
 	}
 
 	return 0;
+}
+
+static int smb347_set_property(struct power_supply *psy,
+			       enum power_supply_property prop,
+			       const union power_supply_propval *val)
+{
+	struct smb347_charger *smb = power_supply_get_drvdata(psy);
+
+	switch (prop) {
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		return smb347_limit_set(smb, prop, val->intval);
+	default:
+		return -EINVAL;
+	}
+}
+
+static int smb347_property_is_writeable(struct power_supply *psy,
+					enum power_supply_property prop)
+{
+	return prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
+	       prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
 }
 
 static int smb347_get_property(struct power_supply *psy,
@@ -1409,6 +1708,8 @@ static enum power_supply_property smb347_properties[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 };
 
 static bool smb347_volatile_reg(struct device *dev, unsigned int reg)
@@ -1726,6 +2027,8 @@ static const struct power_supply_desc smb347_mains_desc = {
 	.name		= "smb347-mains",
 	.type		= POWER_SUPPLY_TYPE_MAINS,
 	.get_property	= smb347_get_property,
+	.set_property	= smb347_set_property,
+	.property_is_writeable = smb347_property_is_writeable,
 	.properties	= smb347_properties,
 	.num_properties	= ARRAY_SIZE(smb347_properties),
 };
@@ -1734,6 +2037,8 @@ static const struct power_supply_desc smb347_usb_desc = {
 	.name		= "smb347-usb",
 	.type		= POWER_SUPPLY_TYPE_USB,
 	.get_property	= smb347_get_property,
+	.set_property	= smb347_set_property,
+	.property_is_writeable = smb347_property_is_writeable,
 	.properties	= smb347_properties,
 	.num_properties	= ARRAY_SIZE(smb347_properties),
 };
@@ -1791,6 +2096,10 @@ static int smb347_probe(struct i2c_client *client)
 	smb->id = id->driver_data;
 	mutex_init(&smb->ef60_lock);
 	INIT_DELAYED_WORK(&smb->ef60_poll, smb347_ef60_poll_work);
+	smb->limit_start = 0;
+	smb->limit_end = 100;
+	INIT_WORK(&smb->limit_work, smb347_limit_work);
+	alarm_init(&smb->limit_alarm, ALARM_BOOTTIME, smb347_limit_alarm);
 	i2c_set_clientdata(client, smb);
 
 	smb347_dt_parse_dev_info(smb);
@@ -1848,6 +2157,12 @@ static int smb347_probe(struct i2c_client *client)
 		return PTR_ERR(smb->usb_rdev);
 	}
 
+	smb->limit_ws = wakeup_source_register(dev, "smb347-limit");
+	smb->limit_nb.notifier_call = smb347_limit_notify;
+	ret = power_supply_reg_notifier(&smb->limit_nb);
+	if (ret)
+		dev_warn(dev, "charging limit: no battery level reports (%d)\n", ret);
+
 	if (smb->irq_unsupported)
 		queue_delayed_work(system_freezable_power_efficient_wq,
 				   &smb->ef60_poll, SMB347_POLL_JIFFIES);
@@ -1859,13 +2174,30 @@ static void smb347_remove(struct i2c_client *client)
 {
 	struct smb347_charger *smb = i2c_get_clientdata(client);
 
+	power_supply_unreg_notifier(&smb->limit_nb);
+	alarm_cancel(&smb->limit_alarm);
 	cancel_delayed_work_sync(&smb->ef60_poll);
+	cancel_work_sync(&smb->limit_work);
+	wakeup_source_unregister(smb->limit_ws);
+	smb->limit_ws = NULL;
 	smb347_usb_vbus_regulator_disable(smb->usb_rdev);
 	smb347_irq_disable(smb);
 }
 
 static void smb347_shutdown(struct i2c_client *client)
 {
+	struct smb347_charger *smb = i2c_get_clientdata(client);
+
+	/*
+	 * Power off or reboot: the limit is Android's and is not kept, so do
+	 * not leave charging turned off for the bootloader's off-mode
+	 * charging or the next boot.
+	 */
+	mutex_lock(&smb->ef60_lock);
+	smb->limit_end = 100;
+	smb347_limit_update(smb);
+	mutex_unlock(&smb->ef60_lock);
+
 	smb347_remove(client);
 }
 
@@ -1890,6 +2222,7 @@ static struct i2c_driver smb347_driver = {
 		.name = "smb347",
 		.of_match_table = smb3xx_of_match,
 		.dev_groups = smb347_ef60_groups,
+		.pm = pm_sleep_ptr(&smb347_pm_ops),
 	},
 	.probe = smb347_probe,
 	.remove = smb347_remove,
