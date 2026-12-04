@@ -85,6 +85,14 @@
 		};
 	};
 
+	/*
+	 * Power-on record of the Pantech SBL/LK in SMEM item 135 (read only) and
+	 * the stock automatic power-on after LK's low-battery charger boot.
+	 */
+	power-on {
+		compatible = "pantech,ef60-power-on";
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 

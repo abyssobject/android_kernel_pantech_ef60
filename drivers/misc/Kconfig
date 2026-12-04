@@ -604,4 +604,15 @@ config EF60_CAMID
 	  vendor order on request and reads their chip id over CCI. Bring-up
 	  aid for the camera; nothing is powered at boot.
 
+config EF60_PWRON
+	bool "Pantech ef60 stock power-on record and automatic power-on"
+	depends on QCOM_SMEM && POWER_SUPPLY && OF
+	help
+	  Reads (never writes) the power-on record the Pantech bootloader
+	  leaves in SMEM item 135 on the IM-A900 (ef60) and shows it in
+	  sysfs. After a low-battery charger boot chosen by the stock LK
+	  (androidboot.mode=charger with auto_power_on_soc_check set) it
+	  restarts into Android once the battery is above 5 %, as the stock
+	  kernel did.
+
 endmenu
