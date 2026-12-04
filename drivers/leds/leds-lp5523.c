@@ -95,9 +95,10 @@ static int lp5523_init_program_engine(struct lp55xx_chip *chip);
  * red, yellow, green, cyan, blue, magenta, red ... (one cycle is 9 x 230 ms = 2.07 s).
  *
  * The stock driver starts it from probe unless the phone booted into the boot loader's
- * charging mode, and ends it at the first notification/battery LED command of the lights
- * HAL (engines off, the six RGB PWMs to 0, the button backlight left alone); a write to
- * boot_rainbow (init at sys.boot_completed) does the same here.
+ * charging mode. On the stock phone it runs until Android has booted and the home screen
+ * is up; here init ends it at sys.boot_completed through boot_rainbow (engines off, the
+ * six RGB PWMs to 0, the button backlight left alone). Brightness the lights HAL sets on
+ * the RGB channels meanwhile (battery LED) is kept and applied when the rainbow ends.
  */
 #define LP5523_RAINBOW_STEP_MS		230
 #define LP5523_RAINBOW_LEDS		(BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(6) | BIT(7))
@@ -143,6 +144,7 @@ static const u8 lp5523_rainbow_step[][2] = {
 
 struct lp5523_rainbow {
 	struct lp55xx_chip *chip;
+	struct lp55xx_led *leds;
 	struct delayed_work work;
 	bool on;
 	unsigned int step;
@@ -207,43 +209,78 @@ static void lp5523_rainbow_start(struct lp5523_rainbow *rb)
 	dev_info(&rb->chip->cl->dev, "boot rainbow on\n");
 }
 
-/* End the rainbow if it is running and @leds (channel bits) touches its LEDs. */
-static void lp5523_rainbow_stop(struct lp55xx_chip *chip, unsigned int leds)
+/* chip->lock held: true while the rainbow owns one of the channels in @leds */
+static bool lp5523_rainbow_owns(struct lp55xx_chip *chip, unsigned int leds)
 {
 	struct lp5523_rainbow *rb = lp5523_rainbow;
-	int i;
 
-	if (!rb || rb->chip != chip || !(leds & LP5523_RAINBOW_LEDS) || !READ_ONCE(rb->on))
-		return;
+	return rb && rb->chip == chip && rb->on && (leds & LP5523_RAINBOW_LEDS);
+}
+
+/* End the rainbow: engines off, RGB PWMs back to what the LED class last asked for. */
+static void lp5523_rainbow_stop(struct lp5523_rainbow *rb)
+{
+	struct lp55xx_chip *chip = rb->chip;
+	struct lp55xx_led *led;
+	int i, j;
 
 	scoped_guard(mutex, &chip->lock) {
 		if (!rb->on)
 			return;
-		WRITE_ONCE(rb->on, false);
+		rb->on = false;
 		lp55xx_stop_all_engine(chip);
 		for (i = 0; i < LP5523_MAX_LEDS; i++)
 			if (LP5523_RAINBOW_LEDS & BIT(i))
 				lp55xx_write(chip, LP5523_REG_LED_PWM_BASE + i, 0);
+		for (i = 0, led = rb->leds; i < chip->num_leds; i++, led++) {
+			if (led->mc_cdev.num_colors) {
+				for (j = 0; j < led->mc_cdev.num_colors; j++)
+					lp55xx_write(chip, LP5523_REG_LED_PWM_BASE +
+						     led->mc_cdev.subled_info[j].channel,
+						     led->mc_cdev.subled_info[j].brightness);
+			} else if (led->brightness &&
+				   (LP5523_RAINBOW_LEDS & BIT(led->chan_nr))) {
+				lp55xx_write(chip, LP5523_REG_LED_PWM_BASE + led->chan_nr,
+					     led->brightness);
+			}
+		}
 	}
 	cancel_delayed_work_sync(&rb->work);
 	dev_info(&chip->cl->dev, "boot rainbow off\n");
 }
 
+/*
+ * While the rainbow runs, brightness for its channels is only remembered (led->brightness,
+ * set by the caller); lp5523_rainbow_stop() writes it.
+ */
 static int lp5523_led_brightness(struct lp55xx_led *led)
 {
-	lp5523_rainbow_stop(led->chip, BIT(led->chan_nr));
-	return lp55xx_led_brightness(led);
+	struct lp55xx_chip *chip = led->chip;
+
+	guard(mutex)(&chip->lock);
+
+	if (lp5523_rainbow_owns(chip, BIT(led->chan_nr)))
+		return 0;
+	return lp55xx_write(chip, LP5523_REG_LED_PWM_BASE + led->chan_nr, led->brightness);
 }
 
 static int lp5523_multicolor_brightness(struct lp55xx_led *led)
 {
+	struct lp55xx_chip *chip = led->chip;
 	unsigned int leds = 0;
-	int i;
+	int i, ret = 0;
+
+	guard(mutex)(&chip->lock);
 
 	for (i = 0; i < led->mc_cdev.num_colors; i++)
 		leds |= BIT(led->mc_cdev.subled_info[i].channel);
-	lp5523_rainbow_stop(led->chip, leds);
-	return lp55xx_multicolor_brightness(led);
+	if (lp5523_rainbow_owns(chip, leds))
+		return 0;
+	for (i = 0; i < led->mc_cdev.num_colors && !ret; i++)
+		ret = lp55xx_write(chip, LP5523_REG_LED_PWM_BASE +
+				   led->mc_cdev.subled_info[i].channel,
+				   led->mc_cdev.subled_info[i].brightness);
+	return ret;
 }
 
 static ssize_t boot_rainbow_show(struct device *dev, struct device_attribute *attr,
@@ -270,7 +307,7 @@ static ssize_t boot_rainbow_store(struct device *dev, struct device_attribute *a
 	if (on)
 		lp5523_rainbow_start(rb);
 	else
-		lp5523_rainbow_stop(rb->chip, LP5523_RAINBOW_LEDS);
+		lp5523_rainbow_stop(rb);
 	return len;
 }
 static DEVICE_ATTR_RW(boot_rainbow);
@@ -582,6 +619,7 @@ static int lp5523_probe(struct i2c_client *client)
 		return 0;
 	led = i2c_get_clientdata(client);
 	rb->chip = led->chip;
+	rb->leds = led;
 	INIT_DELAYED_WORK(&rb->work, lp5523_rainbow_work);
 	lp5523_rainbow = rb;
 	lp5523_rainbow_start(rb);
@@ -594,7 +632,7 @@ static void lp5523_remove(struct i2c_client *client)
 	struct lp5523_rainbow *rb = lp5523_rainbow;
 
 	if (rb && rb->chip == led->chip) {
-		lp5523_rainbow_stop(rb->chip, LP5523_RAINBOW_LEDS);
+		lp5523_rainbow_stop(rb);
 		lp5523_rainbow = NULL;
 	}
 	lp55xx_remove(client);
