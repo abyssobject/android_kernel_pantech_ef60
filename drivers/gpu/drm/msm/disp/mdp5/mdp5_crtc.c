@@ -38,14 +38,6 @@ struct mdp5_crtc {
 	 */
 	u32 flushed_mask;
 
-	/*
-	 * CTL of the last flush, read by the vblank irq: the flip is only
-	 * complete once the hardware has latched that flush (CTL_FLUSH bits
-	 * cleared). Flips held back for a vblank because of that are counted.
-	 */
-	struct mdp5_ctl *flip_ctl;
-	u32 flip_deferred;
-
 #define PENDING_CURSOR 0x1
 #define PENDING_FLIP   0x2
 	atomic_t pending;
@@ -857,7 +849,6 @@ static void mdp5_crtc_atomic_flush(struct drm_crtc *crtc,
 		request_pp_done_pending(crtc);
 
 	mdp5_crtc->flushed_mask = crtc_flush_all(crtc);
-	mdp5_crtc->flip_ctl = mdp5_cstate->ctl;
 
 	/* XXX are we leaking out state here? */
 	mdp5_crtc->vblank.irqmask = mdp5_cstate->vblank_irqmask;
@@ -1217,26 +1208,6 @@ static void mdp5_crtc_vblank_irq(struct mdp_irq *irq, uint32_t irqstatus)
 	mdp_irq_unregister(&get_kms(crtc)->base, &mdp5_crtc->vblank);
 
 	pending = atomic_xchg(&mdp5_crtc->pending, 0);
-
-	/*
-	 * A flush written after the vsync latch point but before this irq ran
-	 * takes effect only at the next vsync: the old buffers are scanned out
-	 * for one more frame. Completing the flip now signals the out-fence
-	 * early, userspace (SurfaceFlinger) renders into a buffer that is still
-	 * on screen and the panel shows a torn frame for one refresh. Wait for
-	 * the vblank at which CTL_FLUSH has really been latched.
-	 */
-	if ((pending & PENDING_FLIP) && mdp5_crtc->flip_ctl &&
-	    (mdp5_ctl_get_commit_status(mdp5_crtc->flip_ctl) &
-	     mdp5_crtc->flushed_mask)) {
-		mdp5_crtc->flip_deferred++;
-		pr_info_ratelimited("ef60 mdp5: %s: flush %08x not latched at vblank, flip deferred (%u)\n",
-				    crtc->name, mdp5_crtc->flushed_mask,
-				    mdp5_crtc->flip_deferred);
-		atomic_or(pending, &mdp5_crtc->pending);
-		mdp_irq_register(&get_kms(crtc)->base, &mdp5_crtc->vblank);
-		return;
-	}
 
 	if (pending & PENDING_FLIP) {
 		complete_flip(crtc, NULL);
