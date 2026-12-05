@@ -97,7 +97,21 @@
 		compatible = "gpio-keys";
 
 		pinctrl-names = "default";
-		pinctrl-0 = <&gpio_keys_pin_a>;
+		pinctrl-0 = <&gpio_keys_pin_a>, <&hall_cover_default>;
+
+		/*
+		 * Smart cover Hall IC on gpio9 (MPM wake pin 6). Stock gpio_switch
+		 * "smart_cover": SW_LID = gpio ^ 1, input pull-up, 10 ms debounce,
+		 * irq wake. The IC drives the line high with no magnet.
+		 */
+		switch-lid {
+			label = "smart_cover";
+			gpios = <&tlmm 9 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			debounce-interval = <10>;
+			wakeup-source;
+		};
 
 		key-volume-up {
 			label = "volume_up";
@@ -1257,6 +1271,13 @@
 };
 
 &tlmm {
+	hall_cover_default: hall-cover-default-state {
+		pins = "gpio9";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
 	nfc_irq_default: nfc-irq-default-state {
 		pins = "gpio59";
 		function = "gpio";
