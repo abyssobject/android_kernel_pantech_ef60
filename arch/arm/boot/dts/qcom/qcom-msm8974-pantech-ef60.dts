@@ -215,6 +215,14 @@
 		vdd-supply = <&vreg_touch_dvdd>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&touch_pin>;
+
+		/*
+		 * Capacitive menu / back keys below the panel: T15 key array
+		 * instance 0 (enabled in the chip's NVRAM exactly as the stock
+		 * driver writes it: CTRL 3, X 28..29, Y 17). Stock fw30 driver,
+		 * PAN_T15_KEYARRAY_ENABLE: key state bit 0 = KEY_MENU, bit 1 = KEY_BACK.
+		 */
+		linux,keycodes = <KEY_MENU>, <KEY_BACK>;
 	};
 };
 
