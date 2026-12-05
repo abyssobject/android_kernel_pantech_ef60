@@ -321,6 +321,50 @@
 				sound-dai = <&q6voicedai CS_VOICE>;
 			};
 		};
+
+		/*
+		 * Bluetooth headset audio (HFP / SCO): the WCN3680 carries SCO as
+		 * PCM to the LPASS internal BT ports (vendor INT_BT_SCO_RX/TX,
+		 * AFE 0x3000/0x3001), not over HCI. Back ends only, no PCM device
+		 * numbers move. Rate from "Internal BTSCO SampleRate".
+		 */
+		int-bt-sco-dai-link {
+			link-name = "INT BT-SCO Playback";
+
+			cpu {
+				sound-dai = <&q6afedai INT_BT_SCO_RX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing>;
+			};
+
+			codec {
+				sound-dai = <&bt_sco_codec 1>;
+			};
+		};
+
+		int-bt-sco-cap-dai-link {
+			link-name = "INT BT-SCO Capture";
+
+			cpu {
+				sound-dai = <&q6afedai INT_BT_SCO_TX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing>;
+			};
+
+			codec {
+				sound-dai = <&bt_sco_codec 1>;
+			};
+		};
+	};
+
+	/* the PCM link to the WCNSS has no codec of its own: generic 8/16 kHz mono end */
+	bt_sco_codec: bt-sco-codec {
+		compatible = "linux,bt-sco";
+		#sound-dai-cells = <1>;
 	};
 };
 

@@ -125,6 +125,20 @@ static int q6afe_usb_hw_params(struct snd_pcm_substream *substream,
 	return 0;
 }
 
+static int q6bt_hw_params(struct snd_pcm_substream *substream,
+			  struct snd_pcm_hw_params *params,
+			  struct snd_soc_dai *dai)
+{
+	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
+	struct q6afe_bt_cfg *bt = &dai_data->port_config[dai->id].bt;
+
+	bt->sample_rate = params_rate(params);
+	bt->bit_width = params_width(params);
+	bt->num_channels = params_channels(params);
+
+	return 0;
+}
+
 static int q6i2s_hw_params(struct snd_pcm_substream *substream,
 			   struct snd_pcm_hw_params *params,
 			   struct snd_soc_dai *dai)
@@ -434,6 +448,10 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 		q6afe_usb_port_prepare(dai_data->port[dai->id],
 				       &dai_data->port_config[dai->id].usb_audio);
 		break;
+	case INT_BT_SCO_RX ... INT_BT_SCO_TX:
+		q6afe_bt_port_prepare(dai_data->port[dai->id],
+				      &dai_data->port_config[dai->id].bt);
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -682,6 +700,8 @@ static const struct snd_soc_dapm_route q6afe_dapm_routes[] = {
 	{"LPI_MI2S_TX_5", NULL, "LPI TX5 MI2S Capture"},
 	{"LPI RX6 MI2S Playback", NULL, "LPI_MI2S_RX_6"},
 	{"LPI_MI2S_TX_6", NULL, "LPI TX6 MI2S Capture"},
+	{"Internal BT-SCO Playback", NULL, "INT_BT_SCO_RX"},
+	{"INT_BT_SCO_TX", NULL, "Internal BT-SCO Capture"},
 };
 
 static int msm_dai_q6_dai_probe(struct snd_soc_dai *dai)
@@ -751,6 +771,14 @@ static const struct snd_soc_dai_ops q6slim_ops = {
 	.hw_params		= q6slim_hw_params,
 	.shutdown		= q6afe_dai_shutdown,
 	.set_channel_map	= q6slim_set_channel_map,
+};
+
+static const struct snd_soc_dai_ops q6bt_ops = {
+	.probe			= msm_dai_q6_dai_probe,
+	.remove			= msm_dai_q6_dai_remove,
+	.prepare		= q6afe_dai_prepare,
+	.hw_params		= q6bt_hw_params,
+	.shutdown		= q6afe_dai_shutdown,
 };
 
 static const struct snd_soc_dai_ops q6tdm_ops = {
@@ -1057,6 +1085,8 @@ static const struct snd_soc_dapm_widget q6afe_dai_widgets[] = {
 		0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("LPI_MI2S_TX_6", NULL,
 		0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_IN("INT_BT_SCO_RX", NULL, 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_OUT("INT_BT_SCO_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
 };
 
 static const struct snd_soc_component_driver q6afe_dai_component = {
@@ -1175,6 +1205,7 @@ static int q6afe_dai_dev_probe(struct platform_device *pdev)
 	cfg.q6tdm_ops = &q6tdm_ops;
 	cfg.q6dma_ops = &q6dma_ops;
 	cfg.q6usb_ops = &q6afe_usb_ops;
+	cfg.q6bt_ops = &q6bt_ops;
 	dais = q6dsp_audio_ports_set_config(dev, &cfg, &num_dais);
 
 	return devm_snd_soc_register_component(dev, &q6afe_dai_component, dais, num_dais);

@@ -12,6 +12,51 @@
 #define SLIM_MAX_RX_PORTS 16
 #define WCD9335_DEFAULT_MCLK_RATE	9600000
 
+struct apq8096_card_data {
+	/* MSM8x74 internal BT voice link: 8 kHz (CVSD) or 16 kHz (mSBC) */
+	unsigned int bt_sco_rate;
+};
+
+static const char *const bt_sco_rate_text[] = {
+	"BTSCO_RATE_8KHZ", "BTSCO_RATE_16KHZ",
+};
+
+static SOC_ENUM_SINGLE_EXT_DECL(bt_sco_rate_enum, bt_sco_rate_text);
+
+static int bt_sco_rate_get(struct snd_kcontrol *kcontrol,
+			   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct apq8096_card_data *data = snd_soc_card_get_drvdata(card);
+
+	ucontrol->value.enumerated.item[0] = data->bt_sco_rate == 16000;
+	return 0;
+}
+
+static int bt_sco_rate_put(struct snd_kcontrol *kcontrol,
+			   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct apq8096_card_data *data = snd_soc_card_get_drvdata(card);
+	unsigned int rate;
+
+	if (ucontrol->value.enumerated.item[0] > 1)
+		return -EINVAL;
+
+	rate = ucontrol->value.enumerated.item[0] ? 16000 : 8000;
+	if (rate == data->bt_sco_rate)
+		return 0;
+
+	data->bt_sco_rate = rate;
+	return 1;
+}
+
+static const struct snd_kcontrol_new apq8096_controls[] = {
+	/* same name as the vendor msm8974 machine driver */
+	SOC_ENUM_EXT("Internal BTSCO SampleRate", bt_sco_rate_enum,
+		     bt_sco_rate_get, bt_sco_rate_put),
+};
+
 static int apq8096_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 				      struct snd_pcm_hw_params *params)
 {
@@ -19,6 +64,21 @@ static int apq8096_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 					SNDRV_PCM_HW_PARAM_RATE);
 	struct snd_interval *channels = hw_param_interval(params,
 					SNDRV_PCM_HW_PARAM_CHANNELS);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+
+	switch (cpu_dai->id) {
+	case INT_BT_SCO_RX:
+	case INT_BT_SCO_TX: {
+		struct apq8096_card_data *data =
+			snd_soc_card_get_drvdata(rtd->card);
+
+		rate->min = rate->max = data->bt_sco_rate;
+		channels->min = channels->max = 1;
+		return 0;
+	}
+	default:
+		break;
+	}
 
 	rate->min = rate->max = 48000;
 	channels->min = channels->max = 2;
@@ -104,6 +164,7 @@ static void apq8096_add_be_ops(struct snd_soc_card *card)
 
 static int apq8096_platform_probe(struct platform_device *pdev)
 {
+	struct apq8096_card_data *data;
 	struct snd_soc_card *card;
 	struct device *dev = &pdev->dev;
 	int ret;
@@ -111,6 +172,14 @@ static int apq8096_platform_probe(struct platform_device *pdev)
 	card = devm_kzalloc(dev, sizeof(*card), GFP_KERNEL);
 	if (!card)
 		return -ENOMEM;
+
+	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+	data->bt_sco_rate = 8000;
+	snd_soc_card_set_drvdata(card, data);
+	card->controls = apq8096_controls;
+	card->num_controls = ARRAY_SIZE(apq8096_controls);
 
 	card->driver_name = "apq8096";
 	card->dev = dev;

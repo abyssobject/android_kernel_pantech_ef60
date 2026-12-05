@@ -47,6 +47,11 @@
 #define AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG	0x00010297
 #define AFE_PARAM_ID_CODEC_DMA_CONFIG	0x000102B8
 #define AFE_PARAM_ID_USB_AUDIO_CONFIG    0x000102A4
+#define AFE_PARAM_ID_INTERNAL_BT_FM_CONFIG	0x00010211
+#define AFE_API_VERSION_INTERNAL_BT_FM_CONFIG	0x1
+/* internal BT voice ports of the MSM8x74 LPASS (WCNSS PCM link) */
+#define AFE_PORT_ID_INTERNAL_BT_SCO_RX	0x3000
+#define AFE_PORT_ID_INTERNAL_BT_SCO_TX	0x3001
 #define AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST	0x000100f4
 #define AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST   0x000100f5
 #define AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST	0x000100f6
@@ -620,6 +625,14 @@ struct afe_param_id_usb_audio_svc_interval {
 	u32	svc_interval;
 } __packed;
 
+/* AFE_PARAM_ID_INTERNAL_BT_FM_CONFIG: BT voice / BT audio / FM of the internal ports */
+struct afe_param_id_internal_bt_fm_cfg {
+	u32	bt_fm_cfg_minor_version;
+	u16	num_channels;
+	u16	bit_width;
+	u32	sample_rate;
+} __packed;
+
 union afe_port_config {
 	struct afe_param_id_hdmi_multi_chan_audio_cfg hdmi_multi_ch;
 	struct afe_param_id_slimbus_cfg           slim_cfg;
@@ -627,6 +640,7 @@ union afe_port_config {
 	struct afe_param_id_tdm_cfg	tdm_cfg;
 	struct afe_param_id_cdc_dma_cfg	dma_cfg;
 	struct afe_param_id_usb_cfg usb_cfg;
+	struct afe_param_id_internal_bt_fm_cfg int_bt_fm;
 } __packed;
 
 
@@ -974,6 +988,10 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 				LPI_MI2S_RX_6, 1, 1},
 	[LPI_MI2S_TX_6] = { AFE_PORT_ID_INT6_MI2S_TX,
 				LPI_MI2S_TX_6, 0, 1},
+	[INT_BT_SCO_RX] = { AFE_PORT_ID_INTERNAL_BT_SCO_RX,
+				INT_BT_SCO_RX, 1, 1},
+	[INT_BT_SCO_TX] = { AFE_PORT_ID_INTERNAL_BT_SCO_TX,
+				INT_BT_SCO_TX, 0, 1},
 };
 
 static void q6afe_port_free(struct kref *ref)
@@ -1387,6 +1405,24 @@ void q6afe_slim_port_prepare(struct q6afe_port *port,
 
 }
 EXPORT_SYMBOL_GPL(q6afe_slim_port_prepare);
+
+/**
+ * q6afe_bt_port_prepare() - Prepare an internal Bluetooth voice afe port.
+ *
+ * @port: Instance of afe port
+ * @cfg: rate / width / channels of the WCNSS PCM link
+ */
+void q6afe_bt_port_prepare(struct q6afe_port *port, struct q6afe_bt_cfg *cfg)
+{
+	union afe_port_config *pcfg = &port->port_cfg;
+
+	pcfg->int_bt_fm.bt_fm_cfg_minor_version =
+		AFE_API_VERSION_INTERNAL_BT_FM_CONFIG;
+	pcfg->int_bt_fm.num_channels = cfg->num_channels;
+	pcfg->int_bt_fm.bit_width = cfg->bit_width;
+	pcfg->int_bt_fm.sample_rate = cfg->sample_rate;
+}
+EXPORT_SYMBOL_GPL(q6afe_bt_port_prepare);
 
 /**
  * q6afe_tdm_port_prepare() - Prepare tdm afe port.
@@ -1855,6 +1891,10 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 		break;
 	case AFE_PORT_ID_USB_RX:
 		cfg_type = AFE_PARAM_ID_USB_AUDIO_CONFIG;
+		break;
+	case AFE_PORT_ID_INTERNAL_BT_SCO_RX:
+	case AFE_PORT_ID_INTERNAL_BT_SCO_TX:
+		cfg_type = AFE_PARAM_ID_INTERNAL_BT_FM_CONFIG;
 		break;
 	default:
 		dev_err(dev, "Invalid port id 0x%x\n", port_id);

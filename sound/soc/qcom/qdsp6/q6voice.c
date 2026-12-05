@@ -23,6 +23,7 @@ struct q6voice_path {
 
 	enum q6voice_path_type type;
 	int tx_port, rx_port;
+	bool tx_mute;		/* uplink device mute, applied whenever the path runs */
 	/* Serialize access to voice path session */
 	struct mutex lock;
 	struct q6voice_path_runtime *runtime;
@@ -77,7 +78,13 @@ static int q6voice_path_start(struct q6voice_path *p)
 		goto start_err;
 	}
 
-	return ret;
+	if (p->tx_mute) {
+		ret = q6cvp_set_tx_mute(cvp, true);
+		if (ret)
+			dev_err(dev, "failed to mute the uplink: %d\n", ret);
+	}
+
+	return 0;
 
 start_err:
 	q6mvm_start(mvm, false);
@@ -259,6 +266,32 @@ void q6voice_set_port(struct q6voice *v, enum q6voice_path_type path,
 		p->rx_port = index;
 }
 EXPORT_SYMBOL_GPL(q6voice_set_port);
+
+bool q6voice_get_tx_mute(struct q6voice *v, enum q6voice_path_type path)
+{
+	return READ_ONCE(v->paths[path].tx_mute);
+}
+EXPORT_SYMBOL_GPL(q6voice_get_tx_mute);
+
+/* Uplink device mute (CVP): kept for later calls, sent now if the path runs. */
+int q6voice_set_tx_mute(struct q6voice *v, enum q6voice_path_type path, bool mute)
+{
+	struct q6voice_path *p = &v->paths[path];
+	int ret = 0;
+
+	mutex_lock(&p->lock);
+	WRITE_ONCE(p->tx_mute, mute);
+	if (p->runtime && p->runtime->started == 3 &&
+	    p->runtime->sessions[Q6VOICE_SERVICE_CVP]) {
+		ret = q6cvp_set_tx_mute(p->runtime->sessions[Q6VOICE_SERVICE_CVP], mute);
+		if (ret)
+			dev_err(v->dev, "failed to %s the uplink: %d\n",
+				mute ? "mute" : "unmute", ret);
+	}
+	mutex_unlock(&p->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6voice_set_tx_mute);
 
 MODULE_AUTHOR("Stephan Gerhold <stephan@gerhold.net>");
 MODULE_DESCRIPTION("Q6Voice driver");

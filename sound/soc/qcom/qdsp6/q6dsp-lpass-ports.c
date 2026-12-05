@@ -672,6 +672,32 @@ static struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 	Q6AFE_CDC_DMA_TX_DAI(TX_CODEC_DMA_TX_5),
 	Q6AFE_CDC_DMA_RX_DAI(RX_CODEC_DMA_RX_6),
 	Q6AFE_CDC_DMA_RX_DAI(RX_CODEC_DMA_RX_7),
+	{
+		/* MSM8x74 internal Bluetooth voice link (WCNSS PCM) */
+		.playback = {
+			.stream_name = "Internal BT-SCO Playback",
+			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+			.channels_min = 1,
+			.channels_max = 1,
+			.rate_min = 8000,
+			.rate_max = 16000,
+		},
+		.id = INT_BT_SCO_RX,
+		.name = "INT_BT_SCO_RX",
+	}, {
+		.capture = {
+			.stream_name = "Internal BT-SCO Capture",
+			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+			.channels_min = 1,
+			.channels_max = 1,
+			.rate_min = 8000,
+			.rate_max = 16000,
+		},
+		.id = INT_BT_SCO_TX,
+		.name = "INT_BT_SCO_TX",
+	},
 };
 
 int q6dsp_audio_ports_of_xlate_dai_name(struct snd_soc_component *component,
@@ -727,6 +753,9 @@ struct snd_soc_dai_driver *q6dsp_audio_ports_set_config(struct device *dev,
 			break;
 		case USB_RX:
 			q6dsp_audio_fe_dais[i].ops = cfg->q6usb_ops;
+			break;
+		case INT_BT_SCO_RX ... INT_BT_SCO_TX:
+			q6dsp_audio_fe_dais[i].ops = cfg->q6bt_ops;
 			break;
 		default:
 			break;

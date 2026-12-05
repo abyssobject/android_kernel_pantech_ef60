@@ -124,6 +124,14 @@ static const struct snd_kcontrol_new voice_tx_mixer_controls[] = {
 	/* MSM8974 + WCD9320: the handset/headset microphones come in on SLIMbus */
 	SOC_SINGLE_EXT("SLIMBUS_0_TX", SLIMBUS_0_TX, 1, 1, 0,
 		       q6voice_get_mixer, q6voice_put_mixer),
+	/* MSM8x74: Bluetooth headset microphone over the WCNSS internal PCM link */
+	SOC_SINGLE_EXT("INT_BT_SCO_TX", INT_BT_SCO_TX, 1, 1, 0,
+		       q6voice_get_mixer, q6voice_put_mixer),
+};
+
+static const struct snd_kcontrol_new int_bt_sco_rx_mixer_controls[] = {
+	SOC_SINGLE_EXT("CS-Voice", INT_BT_SCO_RX, 0, 1, 0,
+		       q6voice_get_mixer, q6voice_put_mixer)
 };
 
 static const struct snd_kcontrol_new slimbus_0_rx_mixer_controls[] = {
@@ -156,6 +164,33 @@ static const struct snd_kcontrol_new quinary_mi2s_rx_mixer_controls[] = {
 		       q6voice_get_mixer, q6voice_put_mixer)
 };
 
+static int q6voice_tx_mute_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+
+	ucontrol->value.integer.value[0] = q6voice_get_tx_mute(v, Q6VOICE_PATH_VOICE);
+	return 0;
+}
+
+static int q6voice_tx_mute_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+	bool mute = !!ucontrol->value.integer.value[0];
+	int ret;
+
+	if (mute == q6voice_get_tx_mute(v, Q6VOICE_PATH_VOICE))
+		return 0;
+	ret = q6voice_set_tx_mute(v, Q6VOICE_PATH_VOICE, mute);
+	return ret ? ret : 1;
+}
+
+/* Uplink mute of the call in the DSP (vocproc), independent of the microphone port */
+static const struct snd_kcontrol_new q6voice_controls[] = {
+	SOC_SINGLE_BOOL_EXT("Voice Tx Mute", 0, q6voice_tx_mute_get, q6voice_tx_mute_put),
+};
+
 static const struct snd_soc_dapm_widget q6voice_dapm_widgets[] = {
 	SND_SOC_DAPM_AIF_IN("CS-VOICE_DL1", "CS-VOICE Playback", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("CS-VOICE_UL1", "CS-VOICE Capture", 0, SND_SOC_NOPM, 0, 0),
@@ -180,6 +215,9 @@ static const struct snd_soc_dapm_widget q6voice_dapm_widgets[] = {
 	SND_SOC_DAPM_MIXER("SLIMBUS_0_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
 			   slimbus_0_rx_mixer_controls,
 			   ARRAY_SIZE(slimbus_0_rx_mixer_controls)),
+	SND_SOC_DAPM_MIXER("INT_BT_SCO_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
+			   int_bt_sco_rx_mixer_controls,
+			   ARRAY_SIZE(int_bt_sco_rx_mixer_controls)),
 };
 
 static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
@@ -189,10 +227,14 @@ static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
 	{ "CS-Voice Capture Mixer",	"QUAT_MI2S_TX",	"QUAT_MI2S_TX" },
 	{ "CS-Voice Capture Mixer",	"QUIN_MI2S_TX",	"QUIN_MI2S_TX" },
 	{ "CS-Voice Capture Mixer",	"SLIMBUS_0_TX",	"SLIMBUS_0_TX" },
+	{ "CS-Voice Capture Mixer",	"INT_BT_SCO_TX", "INT_BT_SCO_TX" },
 	{ "CS-VOICE_UL1",		NULL,		"CS-Voice Capture Mixer" },
 
 	{ "SLIMBUS_0_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
 	{ "SLIMBUS_0_RX",		NULL,		"SLIMBUS_0_RX Voice Mixer" },
+
+	{ "INT_BT_SCO_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
+	{ "INT_BT_SCO_RX",		NULL,		"INT_BT_SCO_RX Voice Mixer" },
 
 	{ "PRI_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
 	{ "SEC_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
@@ -223,6 +265,9 @@ static int q6voice_reg_write(struct snd_soc_component *component,
 static const struct snd_soc_component_driver q6voice_dai_component = {
 	.name = DRV_NAME,
 	.open = q6voice_dai_open,
+
+	.controls = q6voice_controls,
+	.num_controls = ARRAY_SIZE(q6voice_controls),
 
 	.dapm_widgets = q6voice_dapm_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(q6voice_dapm_widgets),

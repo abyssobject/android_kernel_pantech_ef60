@@ -125,6 +125,32 @@ int q6cvp_enable(struct q6voice_session *cvp, bool state)
 }
 EXPORT_SYMBOL_GPL(q6cvp_enable);
 
+#define VSS_IVOLUME_CMD_MUTE_V2		0x0001138B
+#define VSS_IVOLUME_DIRECTION_TX	0
+#define VSS_IVOLUME_MUTE_RAMP_MS	20
+
+struct vss_ivolume_cmd_mute_v2_cmd {
+	struct apr_hdr hdr;
+	u16 direction;
+	u16 mute_flag;
+	u16 ramp_duration_ms;
+} __packed;
+
+/* Device mute of the uplink: silences the vocproc TX whatever AFE port feeds it. */
+int q6cvp_set_tx_mute(struct q6voice_session *cvp, bool mute)
+{
+	struct vss_ivolume_cmd_mute_v2_cmd cmd;
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IVOLUME_CMD_MUTE_V2;
+	cmd.direction = VSS_IVOLUME_DIRECTION_TX;
+	cmd.mute_flag = mute;
+	cmd.ramp_duration_ms = VSS_IVOLUME_MUTE_RAMP_MS;
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_set_tx_mute);
+
 static int q6cvp_probe(struct apr_device *adev)
 {
 	return q6voice_common_probe(adev, Q6VOICE_SERVICE_CVP);
