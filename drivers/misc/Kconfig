@@ -593,6 +593,16 @@ config FPC1080
 	  sensor on SPI (Pantech IM-A900). It exposes /dev/fpc1080 that
 	  delivers the image frames of one swipe to the fingerprint HAL.
 
+config NXP_PN547
+	tristate "NXP PN547 NFC controller character device"
+	depends on I2C && GPIOLIB && OF
+	help
+	  Character device /dev/pn547 for the NXP PN547 NFC controller
+	  (Pantech IM-A900). The Android NXP NCI HAL talks NCI to the
+	  controller through it and switches its enable and firmware
+	  download lines with the PN544_SET_PWR ioctl. Not related to the
+	  in-kernel NFC stack drivers in drivers/nfc.
+
 source "drivers/misc/issei/Kconfig"
 config UID_SYS_STATS
 	bool "Per-UID statistics"

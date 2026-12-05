@@ -1229,3 +1229,55 @@
 		bias-pull-down;
 	};
 };
+
+/*
+ * NFC controller NXP PN547 on BLSP1 QUP6 (stock msm8974-ef60s.dtsi "pn547@28",
+ * i2c@f9928000, 400 kHz). IRQ gpio59 (level high), VEN gpio50 (stock gpiomux:
+ * 8 mA, keeper), firmware download request PM8941 GPIO 32 (stock: digital out,
+ * VIN2 = S3, low strength). Reference clock = XO buffer A2 under pin control
+ * (stock clock-8974.c cxo_a2_pin for "pn547"): it runs while the controller
+ * asserts CLK_REQ.
+ */
+&blsp1_i2c6 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	nfc@28 {
+		compatible = "nxp,pn547";
+		reg = <0x28>;
+		interrupts-extended = <&tlmm 59 IRQ_TYPE_LEVEL_HIGH>;
+		irq-gpios = <&tlmm 59 GPIO_ACTIVE_HIGH>;
+		enable-gpios = <&tlmm 50 GPIO_ACTIVE_HIGH>;
+		firmware-gpios = <&pm8941_gpios 32 GPIO_ACTIVE_HIGH>;
+		clocks = <&rpmcc RPM_SMD_CXO_A2_PIN>;
+		clock-names = "xo";
+		pinctrl-names = "default";
+		pinctrl-0 = <&nfc_irq_default>, <&nfc_ven_default>, <&nfc_firm_default>;
+	};
+};
+
+&tlmm {
+	nfc_irq_default: nfc-irq-default-state {
+		pins = "gpio59";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	nfc_ven_default: nfc-ven-default-state {
+		pins = "gpio50";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-bus-hold;
+	};
+};
+
+&pm8941_gpios {
+	nfc_firm_default: nfc-firm-default-state {
+		pins = "gpio32";
+		function = "normal";
+		output-low;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+		power-source = <PM8941_GPIO_S3>;
+	};
+};
