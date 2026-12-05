@@ -9,6 +9,7 @@
 
 #include "msm_mmu.h"
 #include <linux/kref.h>
+#include <linux/llist.h>
 #include <linux/dma-resv.h>
 #include "drm/drm_exec.h"
 #include "drm/drm_gpuvm.h"
@@ -218,6 +219,12 @@ struct msm_gem_object {
 	 */
 	struct list_head node;
 
+	/**
+	 * Node in the deferred free list (refcount already 0, see
+	 * msm_gem_free_object())
+	 */
+	struct llist_node free_node;
+
 	struct page **pages;
 	struct sg_table *sgt;
 	void *vaddr;
@@ -298,6 +305,7 @@ int msm_gem_cpu_prep(struct drm_gem_object *obj, uint32_t op, ktime_t *timeout);
 int msm_gem_cpu_fini(struct drm_gem_object *obj);
 int msm_gem_new_handle(struct drm_device *dev, struct drm_file *file,
 		size_t size, uint32_t flags, uint32_t *handle, char *name);
+void msm_gem_flush_deferred_free(void);
 struct drm_gem_object *msm_gem_new(struct drm_device *dev,
 		size_t size, uint32_t flags, struct drm_gem_object *r_obj);
 void *msm_gem_kernel_new(struct drm_device *dev, size_t size, uint32_t flags,

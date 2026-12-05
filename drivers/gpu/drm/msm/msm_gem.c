@@ -1072,8 +1072,76 @@ void msm_gem_describe_objects(struct list_head *list, struct seq_file *m)
 }
 #endif
 
+/*
+ * Buffer page allocation and freeing off the render path.
+ *
+ * Without a page pool, the pages of a GEM object are allocated on its first
+ * pin (normally the first GPU submit that uses it) and freed in the thread
+ * that drops the last reference. For a 1080x1920 window buffer (8 MiB) that
+ * is 2048 shmem pages to allocate and clear plus write-combine cache
+ * maintenance over the whole buffer (highmem pages kmapped one by one on
+ * this 32-bit SoC), and the reverse on free. On the A330 phone (ef60) this
+ * landed in the app RenderThread (first frame of every new surface, ~20 % of
+ * its CPU time during activity transitions) and in SurfaceFlinger's
+ * RenderEngine thread, which drops the last dma-buf reference of released
+ * app buffers in close() (~45 % of its CPU time), so transition frames were
+ * missed.
+ *
+ * ef60_gem_prefault: allocate the pages when userspace creates the object
+ *   (GEM_NEW / dumb create). Buffers are created ahead of use (gralloc,
+ *   BufferQueue::allocateBuffers on a background thread), so the cost moves
+ *   out of the frame.
+ * ef60_gem_deferred_free: the final free runs from a work item instead of
+ *   the thread that dropped the last reference.
+ * Both are runtime switches (/sys/module/msm/parameters) for A/B checks.
+ */
+static bool ef60_gem_prefault = true;
+module_param(ef60_gem_prefault, bool, 0644);
+MODULE_PARM_DESC(ef60_gem_prefault, "Allocate GEM pages at object creation");
+
+static bool ef60_gem_deferred_free = true;
+module_param(ef60_gem_deferred_free, bool, 0644);
+MODULE_PARM_DESC(ef60_gem_deferred_free, "Free GEM objects from a work item");
+
+static void msm_gem_free_work_fn(struct work_struct *work);
+static LLIST_HEAD(msm_gem_free_list);
+static DECLARE_WORK(msm_gem_free_work, msm_gem_free_work_fn);
+
+static void __msm_gem_free_object(struct drm_gem_object *obj);
+
 /* don't call directly!  Use drm_gem_object_put() */
 static void msm_gem_free_object(struct drm_gem_object *obj)
+{
+	/*
+	 * The refcount is 0: LRU scans skip the object
+	 * (kref_get_unless_zero), and it stays on priv->objects, under
+	 * priv->obj_lock, until __msm_gem_free_object() takes it off.
+	 */
+	if (READ_ONCE(ef60_gem_deferred_free)) {
+		if (llist_add(&to_msm_bo(obj)->free_node, &msm_gem_free_list))
+			queue_work(system_unbound_wq, &msm_gem_free_work);
+		return;
+	}
+
+	__msm_gem_free_object(obj);
+}
+
+static void msm_gem_free_work_fn(struct work_struct *work)
+{
+	struct llist_node *list = llist_del_all(&msm_gem_free_list);
+	struct msm_gem_object *msm_obj, *tmp;
+
+	llist_for_each_entry_safe(msm_obj, tmp, list, free_node)
+		__msm_gem_free_object(&msm_obj->base);
+}
+
+/* Wait until every object queued for freeing is gone (driver teardown). */
+void msm_gem_flush_deferred_free(void)
+{
+	flush_work(&msm_gem_free_work);
+}
+
+static void __msm_gem_free_object(struct drm_gem_object *obj)
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
 	struct drm_device *dev = obj->dev;
@@ -1191,6 +1259,21 @@ int msm_gem_new_handle(struct drm_device *dev, struct drm_file *file,
 
 	if (name)
 		msm_gem_object_set_name(obj, "%s", name);
+
+	/*
+	 * ef60_gem_prefault (see msm_gem_free_object()): back the object now.
+	 * On failure the pages are simply allocated on first use, as before.
+	 */
+	if (READ_ONCE(ef60_gem_prefault)) {
+		struct page **pages;
+
+		msm_gem_lock(obj);
+		pages = msm_gem_get_pages_locked(obj, MSM_MADV_WILLNEED);
+		msm_gem_unlock(obj);
+		if (IS_ERR(pages))
+			DRM_DEV_DEBUG_DRIVER(dev->dev, "prefault failed: %ld\n",
+					     PTR_ERR(pages));
+	}
 
 	ret = drm_gem_handle_create(file, obj, handle);
 

@@ -85,6 +85,7 @@ static int msm_drm_uninit(struct device *dev, const struct component_ops *gpu_op
 			msm_drm_kms_unregister(dev);
 	}
 
+	msm_gem_flush_deferred_free();
 	msm_gem_shrinker_cleanup(ddev);
 
 	msm_rd_debugfs_cleanup(priv);
