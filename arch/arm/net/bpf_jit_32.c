@@ -1389,6 +1389,157 @@ static inline void emit_ar_r(const u8 rd, const u8 rt, const u8 rm,
 	}
 }
 
+#if __LINUX_ARM_ARCH__ >= 7
+static inline void emit_dmb_ish(struct jit_ctx *ctx)
+{
+	/* DMB has no condition field, emit() would put AL into it */
+	u32 inst = __opcode_to_mem_arm(ARM_INST_DMB_ISH);
+
+	if (ctx->target != NULL)
+		ctx->target[ctx->idx] = inst;
+	ctx->idx++;
+}
+
+static void emit_atomic_alu(s32 imm, s8 rd, s8 rn, s8 rm, bool carry,
+			    struct jit_ctx *ctx)
+{
+	switch (imm & ~BPF_FETCH) {
+	case BPF_ADD:
+		emit(carry ? ARM_ADC_R(rd, rn, rm) : ARM_ADDS_R(rd, rn, rm), ctx);
+		break;
+	case BPF_AND:
+		emit(ARM_AND_R(rd, rn, rm), ctx);
+		break;
+	case BPF_OR:
+		emit(ARM_ORR_R(rd, rn, rm), ctx);
+		break;
+	case BPF_XOR:
+		emit(ARM_EOR_R(rd, rn, rm), ctx);
+		break;
+	}
+}
+
+/*
+ * Atomic read-modify-write of *(u32 / u64 *)(dst + off) as an exclusive load/store loop:
+ * lr = address, r6 (r7) = old value, r8 (r9) = new value, ip = store-exclusive status.
+ * Only the exclusive pair touches memory between the load and the store, so a 64-bit source
+ * that lives on the stack is reloaded at the top of every try (the new value takes its
+ * registers). The BPF_FETCH forms, xchg and cmpxchg included, are fully ordered like
+ * atomic_fetch_*(); the others are relaxed like atomic_add().
+ */
+static int emit_atomic(const s8 dst[], const s8 src[], s16 off, s32 imm,
+		       bool dw, struct jit_ctx *ctx)
+{
+	const s8 *tmp = bpf2a32[TMP_REG_1];
+	const s8 *tmp2 = bpf2a32[TMP_REG_2];
+	const s8 *r0 = bpf2a32[BPF_REG_0];
+	const s8 *rnew = tmp2;
+	const s8 *rs = NULL;
+	bool alu = true;
+	s8 rd;
+	int loop;
+
+	switch (imm) {
+	case BPF_ADD:
+	case BPF_ADD | BPF_FETCH:
+	case BPF_AND:
+	case BPF_AND | BPF_FETCH:
+	case BPF_OR:
+	case BPF_OR | BPF_FETCH:
+	case BPF_XOR:
+	case BPF_XOR | BPF_FETCH:
+		break;
+	case BPF_XCHG:
+	case BPF_CMPXCHG:
+		alu = false;
+		break;
+	default:
+		/* load-acquire / store-release */
+		return -EOPNOTSUPP;
+	}
+
+	rd = arm_bpf_get_reg32(dst_lo, ARM_LR, ctx);
+	if (off) {
+		emit_mov_i(ARM_IP, (u32)(s32)off, ctx);
+		emit(ARM_ADD_R(ARM_LR, rd, ARM_IP), ctx);
+	} else if (rd != ARM_LR) {
+		emit(ARM_MOV_R(ARM_LR, rd), ctx);
+	}
+
+	if (!alu) {
+		/* the value to store does not change between tries */
+		if (dw) {
+			rs = arm_bpf_get_reg64(src, tmp2, ctx);
+			if ((rs[1] & 1) || rs[0] != rs[1] + 1) {
+				emit(ARM_MOV_R(tmp2[1], rs[1]), ctx);
+				emit(ARM_MOV_R(tmp2[0], rs[0]), ctx);
+				rs = tmp2;
+			}
+			rnew = rs;
+		} else {
+			rd = arm_bpf_get_reg32(src_lo, tmp2[1], ctx);
+			if (rd != tmp2[1])
+				emit(ARM_MOV_R(tmp2[1], rd), ctx);
+		}
+	} else if (!dw) {
+		/* r9 holds a stacked source, r8 the new value */
+		rd = arm_bpf_get_reg32(src_lo, tmp2[0], ctx);
+	}
+
+	if (imm & BPF_FETCH)
+		emit_dmb_ish(ctx);
+
+	loop = ctx->idx;
+	if (dw) {
+		if (alu)
+			rs = arm_bpf_get_reg64(src, tmp2, ctx);
+		emit(ARM_LDREXD(tmp[1], ARM_LR), ctx);
+		if (imm == BPF_CMPXCHG) {
+			emit(ARM_CMP_R(tmp[1], r0[1]), ctx);
+			_emit(ARM_COND_EQ, ARM_CMP_R(tmp[0], r0[0]), ctx);
+			/* to the end of the loop: strexd, cmp, bne */
+			_emit(ARM_COND_NE, ARM_B(2), ctx);
+		} else if (alu) {
+			emit_atomic_alu(imm, tmp2[1], tmp[1], rs[1], false, ctx);
+			emit_atomic_alu(imm, tmp2[0], tmp[0], rs[0], true, ctx);
+		}
+		emit(ARM_STREXD(ARM_IP, rnew[1], ARM_LR), ctx);
+	} else {
+		emit(ARM_LDREX(tmp[1], ARM_LR), ctx);
+		if (imm == BPF_CMPXCHG) {
+			emit(ARM_CMP_R(tmp[1], r0[1]), ctx);
+			_emit(ARM_COND_NE, ARM_B(2), ctx);
+		} else if (alu) {
+			emit_atomic_alu(imm, tmp2[1], tmp[1], rd, false, ctx);
+		}
+		emit(ARM_STREX(ARM_IP, rnew[1], ARM_LR), ctx);
+	}
+	emit(ARM_CMP_I(ARM_IP, 0), ctx);
+	_emit(ARM_COND_NE, ARM_B(loop - ctx->idx - 2), ctx);
+
+	if (imm & BPF_FETCH)
+		emit_dmb_ish(ctx);
+
+	if (imm == BPF_CMPXCHG) {
+		/* r0 = old value, zero extended for 32 bits */
+		emit(ARM_MOV_R(r0[1], tmp[1]), ctx);
+		if (dw)
+			emit(ARM_MOV_R(r0[0], tmp[0]), ctx);
+		else
+			emit_mov_i(r0[0], 0, ctx);
+	} else if (imm & BPF_FETCH) {
+		/* src = old value, zero extended for 32 bits */
+		if (dw) {
+			arm_bpf_put_reg64(src, tmp, ctx);
+		} else {
+			arm_bpf_put_reg32(src_lo, tmp[1], ctx);
+			emit_a32_mov_i(src_hi, 0, ctx);
+		}
+	}
+	return 0;
+}
+#endif /* __LINUX_ARM_ARCH__ >= 7 */
+
 static int out_offset = -1; /* initialized on the first pass of build_body() */
 static int emit_bpf_tail_call(struct jit_ctx *ctx)
 {
@@ -1898,7 +2049,13 @@ exit:
 	/* Atomic ops */
 	case BPF_STX | BPF_ATOMIC | BPF_W:
 	case BPF_STX | BPF_ATOMIC | BPF_DW:
+#if __LINUX_ARM_ARCH__ >= 7
+		if (emit_atomic(dst, src, off, imm, BPF_SIZE(code) == BPF_DW, ctx))
+			goto notyet;
+		break;
+#else
 		goto notyet;
+#endif
 	/* STX: *(size *)(dst + off) = src */
 	case BPF_STX | BPF_MEM | BPF_W:
 	case BPF_STX | BPF_MEM | BPF_H:

@@ -147,6 +147,13 @@
 
 #define ARM_INST_UXTH		0x06ff0070
 
+/* exclusive load/store (ARMv6K+) and the inner shareable barrier (ARMv7) */
+#define ARM_INST_LDREX		0x01900f9f
+#define ARM_INST_STREX		0x01800f90
+#define ARM_INST_LDREXD		0x01b00f9f
+#define ARM_INST_STREXD		0x01a00f90
+#define ARM_INST_DMB_ISH	0xf57ff05b	/* unconditional encoding */
+
 /*
  * Use a suitable undefined instruction to use for ARM/Thumb2 faulting.
  * We need to be careful not to conflict with those used by other modules
@@ -276,5 +283,11 @@
 #define ARM_MLS(rd, rn, rm, ra)	(ARM_INST_MLS | (rd) << 16 | (rn) | (rm) << 8 \
 				 | (ra) << 12)
 #define ARM_UXTH(rd, rm)	(ARM_INST_UXTH | (rd) << 12 | (rm))
+
+#define ARM_LDREX(rt, rn)	(ARM_INST_LDREX | (rn) << 16 | (rt) << 12)
+#define ARM_STREX(rd, rt, rn)	(ARM_INST_STREX | (rn) << 16 | (rd) << 12 | (rt))
+/* rt must be even and not r14, the pair is rt, rt + 1 */
+#define ARM_LDREXD(rt, rn)	(ARM_INST_LDREXD | (rn) << 16 | (rt) << 12)
+#define ARM_STREXD(rd, rt, rn)	(ARM_INST_STREXD | (rn) << 16 | (rd) << 12 | (rt))
 
 #endif /* PFILTER_OPCODES_ARM_H */
