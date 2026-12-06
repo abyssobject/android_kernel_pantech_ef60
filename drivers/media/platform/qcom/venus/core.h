@@ -531,8 +531,6 @@ struct venus_inst {
 	unsigned int bit_depth;
 	unsigned int pic_struct;
 	bool next_buf_last;
-	/* decoder: the capture queue was started once since the session start */
-	bool cap_started;
 	bool drain_active;
 	enum venus_inst_modes flags;
 	struct ida dpb_ids;

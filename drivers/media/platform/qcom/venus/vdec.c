@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-event.h>
@@ -1108,18 +1109,19 @@ static int vdec_start_capture(struct venus_inst *inst)
 	 * as the new scratch buffers are set, and goes on with the input it
 	 * holds. If no output buffer has arrived by then it stops with
 	 * "Err_Fatal vbuffer.c:1155" - about 3 ms after the scratch buffers on
-	 * the MSM8974 firmware, which a driver thread preempted under CPU load
-	 * misses (3 of 20 decodes with four busy CPUs; 10 of 10 with a 10 ms
-	 * gap). So hand the capture buffers over first; the firmware keeps them
-	 * until it resumes.
+	 * the MSM8974 firmware, which this thread misses when the scheduler
+	 * runs something else in between (3 of 20 decodes with four busy CPUs;
+	 * 10 of 10 with a 10 ms gap).
 	 *
-	 * Only for the first capture start of a session, the case measured
-	 * above. In a resolution change while decoding (640x320 -> 1280x720)
-	 * the same order stopped CPU0 for good: the firmware that has decoded
-	 * already must not get the new, bigger capture buffers while it still
-	 * has the old scratch buffers. That case keeps the order it always had.
+	 * The order of the commands stays the one the firmware has always got
+	 * (handing the capture buffers over before the scratch buffers made a
+	 * CPU0 hang in the resolution change 640x320 -> 1280x720 on 12-07,
+	 * twice). Only the time between them is guaranteed: the thread runs
+	 * as a real-time task from the scratch buffers until the capture
+	 * buffers are queued.
 	 */
-	bool cap_first = IS_V1(inst->core) && !inst->cap_started;
+	bool boosted = false;
+	int nice = 0;
 	int ret;
 
 	if (!inst->streamon_out)
@@ -1148,10 +1150,10 @@ reconfigure:
 	if (ret)
 		return ret;
 
-	if (cap_first) {
-		ret = venus_helper_process_initial_cap_bufs(inst);
-		if (ret)
-			goto err;
+	if (IS_V1(inst->core) && current->policy == SCHED_NORMAL) {
+		nice = task_nice(current);
+		sched_set_fifo(current);
+		boosted = true;
 	}
 
 	ret = venus_helper_intbufs_realloc(inst);
@@ -1174,11 +1176,12 @@ reconfigure:
 	if (ret)
 		goto free_dpb_bufs;
 
-	if (!cap_first) {
-		ret = venus_helper_process_initial_cap_bufs(inst);
-		if (ret)
-			goto free_dpb_bufs;
-	}
+	ret = venus_helper_process_initial_cap_bufs(inst);
+	if (ret)
+		goto free_dpb_bufs;
+
+	if (boosted)
+		sched_set_normal(current, nice);
 
 	inst->codec_state = VENUS_DEC_STATE_DECODING;
 
@@ -1186,7 +1189,6 @@ reconfigure:
 		inst->codec_state = VENUS_DEC_STATE_DRAIN;
 
 	inst->streamon_cap = 1;
-	inst->cap_started = true;
 	inst->sequence_cap = 0;
 	inst->reconfig = false;
 	inst->drain_active = false;
@@ -1196,6 +1198,8 @@ reconfigure:
 free_dpb_bufs:
 	venus_helper_free_dpb_bufs(inst);
 err:
+	if (boosted)
+		sched_set_normal(current, nice);
 	return ret;
 }
 
@@ -1235,7 +1239,6 @@ static int vdec_start_output(struct venus_inst *inst)
 	inst->sequence_out = 0;
 	inst->reconfig = false;
 	inst->next_buf_last = false;
-	inst->cap_started = false;
 
 	ret = vdec_set_properties(inst);
 	if (ret)
