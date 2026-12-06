@@ -1112,8 +1112,14 @@ static int vdec_start_capture(struct venus_inst *inst)
 	 * misses (3 of 20 decodes with four busy CPUs; 10 of 10 with a 10 ms
 	 * gap). So hand the capture buffers over first; the firmware keeps them
 	 * until it resumes.
+	 *
+	 * Only for the first capture start of a session, the case measured
+	 * above. In a resolution change while decoding (640x320 -> 1280x720)
+	 * the same order stopped CPU0 for good: the firmware that has decoded
+	 * already must not get the new, bigger capture buffers while it still
+	 * has the old scratch buffers. That case keeps the order it always had.
 	 */
-	bool cap_first = IS_V1(inst->core);
+	bool cap_first = IS_V1(inst->core) && !inst->cap_started;
 	int ret;
 
 	if (!inst->streamon_out)
@@ -1180,6 +1186,7 @@ reconfigure:
 		inst->codec_state = VENUS_DEC_STATE_DRAIN;
 
 	inst->streamon_cap = 1;
+	inst->cap_started = true;
 	inst->sequence_cap = 0;
 	inst->reconfig = false;
 	inst->drain_active = false;
@@ -1228,6 +1235,7 @@ static int vdec_start_output(struct venus_inst *inst)
 	inst->sequence_out = 0;
 	inst->reconfig = false;
 	inst->next_buf_last = false;
+	inst->cap_started = false;
 
 	ret = vdec_set_properties(inst);
 	if (ret)
