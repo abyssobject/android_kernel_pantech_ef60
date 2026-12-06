@@ -1033,6 +1033,16 @@ static int vdec_queue_setup(struct vb2_queue *q,
 		mutex_lock(&inst->lock);
 		if (inst->codec_state == VENUS_DEC_STATE_CAPTURE_SETUP)
 			inst->codec_state = VENUS_DEC_STATE_STOPPED;
+		/*
+		 * A source change that came while the capture queue was not
+		 * started (see vdec_start_capture()) leaves the empty LAST
+		 * buffer of the old buffer set pending. The client is setting
+		 * up the new set already: without this the first new buffer
+		 * would be returned empty with V4L2_BUF_FLAG_LAST, and every
+		 * DQBUF(CAPTURE) after it fails with -EPIPE.
+		 */
+		if (inst->codec_state == VENUS_DEC_STATE_DRC && !inst->streamon_cap)
+			inst->next_buf_last = false;
 		mutex_unlock(&inst->lock);
 		break;
 	default:
