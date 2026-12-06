@@ -154,6 +154,13 @@ static void pm8xxx_work_handler(struct work_struct *work)
 		vib->active = true;
 		vib->level = VIB_MIN_LEVEL_mV(vib);
 		vib->level += mult_frac(VIB_MAX_LEVELS(vib), vib->speed, MAX_FF_SPEED);
+		/*
+		 * VIB_MAX_LEVELS includes one step above the maximum: at full speed
+		 * the level is one step too high (PM8916/PM8941: 3200 mV = step 32,
+		 * which does not fit the 5-bit field and is written as 0).
+		 */
+		if (vib->level > VIB_MAX_LEVEL_mV(vib))
+			vib->level = VIB_MAX_LEVEL_mV(vib);
 	} else {
 		vib->active = false;
 		vib->level = VIB_MIN_LEVEL_mV(vib);
