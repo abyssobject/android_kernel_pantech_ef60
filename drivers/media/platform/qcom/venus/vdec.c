@@ -762,7 +762,6 @@ static int vdec_set_work_route(struct venus_inst *inst)
 static int vdec_output_conf(struct venus_inst *inst)
 {
 	struct venus_core *core = inst->core;
-	struct hfi_enable en = { .enable = 1 };
 	struct hfi_buffer_requirements bufreq;
 	u32 width = inst->width;
 	u32 height = inst->height;
@@ -776,8 +775,21 @@ static int vdec_output_conf(struct venus_inst *inst)
 		return ret;
 
 	if (core->res->hfi_version == HFI_VERSION_1XX) {
+		/*
+		 * With "continue data transfer" on, the firmware does not wait
+		 * after a sequence change that fits the current buffers: it
+		 * keeps decoding into them. This driver handles every sequence
+		 * change event the same way (DRC: flush, source change event,
+		 * the client sets up the capture queue again, session continue),
+		 * so the client unmaps buffers the firmware still writes to: on
+		 * MSM8974 a 1280x720 -> 854x480 change in one stream ended in
+		 * IOMMU faults and a firmware exception. Keep it off so that the
+		 * firmware holds the session until hfi_session_continue().
+		 */
+		struct hfi_enable cont = { .enable = 0 };
+
 		ptype = HFI_PROPERTY_PARAM_VDEC_CONTINUE_DATA_TRANSFER;
-		ret = hfi_session_set_property(inst, ptype, &en);
+		ret = hfi_session_set_property(inst, ptype, &cont);
 		if (ret)
 			return ret;
 	}
