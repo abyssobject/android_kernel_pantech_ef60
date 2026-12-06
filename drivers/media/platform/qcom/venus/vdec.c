@@ -1363,10 +1363,12 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 
 	mutex_lock(&inst->lock);
 
-	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		ret = vdec_stop_capture(inst);
-	else
+		venus_helper_drop_buf_refs(inst);
+	} else {
 		ret = vdec_stop_output(inst);
+	}
 
 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
 
@@ -1449,9 +1451,12 @@ static void vdec_buf_cleanup(struct vb2_buffer *vb)
 	struct venus_buffer *buf = to_venus_buffer(vbuf);
 
 	mutex_lock(&inst->lock);
-	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		if (!list_empty(&inst->registeredbufs))
 			list_del_init(&buf->reg_list);
+		/* still waiting for a firmware reference release: forget it */
+		list_del_init(&buf->ref_list);
+	}
 	mutex_unlock(&inst->lock);
 
 	inst->buf_count--;

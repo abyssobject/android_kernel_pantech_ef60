@@ -1451,12 +1451,36 @@ int venus_helper_vb2_buf_init(struct vb2_buffer *vb)
 	buf->size = vb2_plane_size(vb, 0);
 	buf->dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
 
-	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		/* a new memory: no firmware reference, not waiting on one */
+		buf->flags &= ~HFI_BUFFERFLAG_READONLY;
+		INIT_LIST_HEAD(&buf->ref_list);
 		list_add_tail(&buf->reg_list, &inst->registeredbufs);
+	}
 
 	return 0;
 }
 EXPORT_SYMBOL_GPL(venus_helper_vb2_buf_init);
+
+/*
+ * The capture queue stopped: the firmware has been flushed and holds no
+ * reference to any capture buffer any more, and buffers that were waiting for
+ * a reference to be released (delayed_process) have been returned to vb2 with
+ * the rest. Forget both, or the delayed work would hand a buffer that is back
+ * with the client - or freed by REQBUFS(0) after a resolution change - to the
+ * firmware. Called with inst->lock held.
+ */
+void venus_helper_drop_buf_refs(struct venus_inst *inst)
+{
+	struct venus_buffer *buf, *n;
+
+	list_for_each_entry_safe(buf, n, &inst->delayed_process, ref_list)
+		list_del_init(&buf->ref_list);
+
+	list_for_each_entry(buf, &inst->registeredbufs, reg_list)
+		buf->flags &= ~HFI_BUFFERFLAG_READONLY;
+}
+EXPORT_SYMBOL_GPL(venus_helper_drop_buf_refs);
 
 int venus_helper_vb2_buf_prepare(struct vb2_buffer *vb)
 {
