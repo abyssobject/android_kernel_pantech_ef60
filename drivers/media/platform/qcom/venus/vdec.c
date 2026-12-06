@@ -1101,6 +1101,19 @@ static int vdec_verify_conf(struct venus_inst *inst)
 
 static int vdec_start_capture(struct venus_inst *inst)
 {
+	/*
+	 * HFI 1xx has no session continue (hfi_session_continue() does
+	 * nothing) and rejects CONTINUE_DATA_TRANSFER in this state: the
+	 * firmware leaves the "insufficient resources" wait by itself as soon
+	 * as the new scratch buffers are set, and goes on with the input it
+	 * holds. If no output buffer has arrived by then it stops with
+	 * "Err_Fatal vbuffer.c:1155" - about 3 ms after the scratch buffers on
+	 * the MSM8974 firmware, which a driver thread preempted under CPU load
+	 * misses (3 of 20 decodes with four busy CPUs; 10 of 10 with a 10 ms
+	 * gap). So hand the capture buffers over first; the firmware keeps them
+	 * until it resumes.
+	 */
+	bool cap_first = IS_V1(inst->core);
 	int ret;
 
 	if (!inst->streamon_out)
@@ -1129,6 +1142,12 @@ reconfigure:
 	if (ret)
 		return ret;
 
+	if (cap_first) {
+		ret = venus_helper_process_initial_cap_bufs(inst);
+		if (ret)
+			goto err;
+	}
+
 	ret = venus_helper_intbufs_realloc(inst);
 	if (ret)
 		goto err;
@@ -1149,9 +1168,11 @@ reconfigure:
 	if (ret)
 		goto free_dpb_bufs;
 
-	ret = venus_helper_process_initial_cap_bufs(inst);
-	if (ret)
-		goto free_dpb_bufs;
+	if (!cap_first) {
+		ret = venus_helper_process_initial_cap_bufs(inst);
+		if (ret)
+			goto free_dpb_bufs;
+	}
 
 	inst->codec_state = VENUS_DEC_STATE_DECODING;
 
