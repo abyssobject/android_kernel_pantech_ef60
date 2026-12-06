@@ -1230,6 +1230,8 @@ void icc_sync_state(struct device *dev)
 	mutex_lock(&icc_bw_lock);
 	synced_state = true;
 	list_for_each_entry(p, &icc_providers, provider_list) {
+		bool applied = false;
+
 		dev_dbg(p->dev, "interconnect provider is in synced state\n");
 		list_for_each_entry(n, &p->nodes, node_list) {
 			if (n->init_avg || n->init_peak) {
@@ -1237,7 +1239,19 @@ void icc_sync_state(struct device *dev)
 				n->init_peak = 0;
 				aggregate_requests(n);
 				p->set(n, n);
+				applied = true;
 			}
+		}
+		/*
+		 * A provider that reports no initial bandwidth (get_bw returning 0)
+		 * and that no consumer has asked for anything yet never had set()
+		 * called: whatever the boot loader or a clock handoff left in the
+		 * hardware stays there. Apply its aggregate once now.
+		 */
+		if (!applied && !list_empty(&p->nodes)) {
+			n = list_first_entry(&p->nodes, struct icc_node, node_list);
+			aggregate_requests(n);
+			p->set(n, n);
 		}
 	}
 	mutex_unlock(&icc_bw_lock);

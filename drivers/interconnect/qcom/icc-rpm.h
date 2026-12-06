@@ -64,6 +64,7 @@ struct qcom_icc_provider {
 	const struct rpm_clk_resource *bus_clk_desc;
 	struct clk *bus_clk;
 	bool keep_alive;
+	bool active_handoff;
 	bool ignore_enxio;
 	int num_intf_clks;
 	struct clk_bulk_data intf_clks[] __counted_by(num_intf_clks);

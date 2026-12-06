@@ -437,6 +437,10 @@ static int qcom_icc_set(struct icc_node *src, struct icc_node *dst)
 	if (!qp->bus_clk_desc && !qp->bus_clk)
 		return 0;
 
+	/* first real request on this bus: the active set is ours from now on */
+	if (active_rate || sleep_rate)
+		qp->active_handoff = false;
+
 	/*
 	 * Downstream checks whether the requested rate is zero, but it makes little sense
 	 * to vote for a value that's below the lower threshold, so let's not do so.
@@ -456,7 +460,8 @@ static int qcom_icc_set(struct icc_node *src, struct icc_node *dst)
 	active_rate = min_t(u64, active_rate, INT_MAX);
 	sleep_rate = min_t(u64, sleep_rate, INT_MAX);
 
-	if (active_rate != qp->bus_clk_rate[QCOM_SMD_RPM_ACTIVE_STATE]) {
+	if (!qp->active_handoff &&
+	    active_rate != qp->bus_clk_rate[QCOM_SMD_RPM_ACTIVE_STATE]) {
 		ret = qcom_icc_rpm_set_bus_rate(qp->bus_clk_desc, QCOM_SMD_RPM_ACTIVE_STATE,
 						active_rate);
 		if (ret)
@@ -552,6 +557,17 @@ int qnoc_probe(struct platform_device *pdev)
 			return -ENOMEM;
 
 		qp->bus_clk_desc = desc->bus_clk_desc;
+		/*
+		 * clk-smd-rpm hands the bus clocks over to us at INT_MAX in both
+		 * the active and the sleep set (clk_smd_rpm_handoff). The sleep
+		 * cache starts from there, not from 0, or an aggregate of 0 is
+		 * never sent and the RPM keeps the bus at its maximum while this
+		 * processor sleeps (MSM8974: no vdd_min). The active set stays as
+		 * handed off until a consumer asks for bandwidth on this bus:
+		 * masters without interconnect votes (SDCC, USB, BLSP) rely on it.
+		 */
+		qp->bus_clk_rate[QCOM_SMD_RPM_SLEEP_STATE] = INT_MAX;
+		qp->active_handoff = true;
 	} else {
 		/* Some older SoCs may have a single non-RPM-owned bus clock. */
 		qp->bus_clk = devm_clk_get_optional(dev, "bus");
