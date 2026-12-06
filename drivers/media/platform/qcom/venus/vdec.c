@@ -1091,6 +1091,24 @@ static int vdec_start_capture(struct venus_inst *inst)
 		return 0;
 	}
 
+	/*
+	 * HFI 1xx: vb2 starts the capture queue only once all of its buffers
+	 * are queued (min_queued_buffers). A source change that arrives while
+	 * the queue is streaming but not started yet - after a seek or flush,
+	 * before the client has requeued every buffer - leaves the instance in
+	 * DRC, and the client's STREAMOFF(CAPTURE) does not reach
+	 * vdec_stop_capture() (vb2 stops only a started queue). The firmware
+	 * holds no capture buffers then and waits for hfi_session_continue()
+	 * (the output flush was sent with the event), so reconfigure here as
+	 * vdec_stop_capture() and queue setup would have arranged; returning
+	 * would leave the session stalled for good.
+	 */
+	if (IS_V1(inst->core) && inst->codec_state == VENUS_DEC_STATE_DRC &&
+	    inst->reconfig && !inst->streamon_cap) {
+		venus_helper_free_dpb_bufs(inst);
+		goto reconfigure;
+	}
+
 	if (inst->codec_state != VENUS_DEC_STATE_STOPPED)
 		return 0;
 
