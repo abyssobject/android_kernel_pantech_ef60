@@ -16,8 +16,16 @@
 //
 // Controlling CPU stall warnings, including delay calculation.
 
-/* panic() on RCU Stall sysctl. */
-static int sysctl_panic_on_rcu_stall __read_mostly;
+/*
+ * panic() on RCU Stall sysctl.
+ *
+ * ef60: on, so a CPU that stays out of the scheduler (12-07: CPU0 never woke
+ * from idle, the other three cores went on and kept the userspace watchdog
+ * fed, the phone hung for good) is detected by another core after the stall
+ * timeout and the phone restarts by itself (panic=10 on the command line);
+ * the stall report stays in pstore.
+ */
+static int sysctl_panic_on_rcu_stall __read_mostly = 1;
 static int sysctl_max_rcu_stall_to_panic __read_mostly;
 
 static const struct ctl_table rcu_stall_sysctl_table[] = {
