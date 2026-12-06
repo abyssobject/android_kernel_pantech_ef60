@@ -826,6 +826,11 @@ u32 hfi_process_msg_packet(struct venus_core *core, struct hfi_pkt_hdr *hdr)
 	if (!found)
 		return hdr->pkt_type;
 
+	/* dynamic debug only: the message stream from the firmware */
+	if (hdr->pkt_type != HFI_MSG_SYS_COV && hdr->pkt_type != HFI_MSG_SYS_DEBUG)
+		dev_dbg(dev, VDBGL "msg %x: %*ph\n", hdr->pkt_type,
+			(int)min_t(u32, hdr->size, 40), hdr);
+
 	if (hdr->size && hdr->size < handler->pkt_sz &&
 	    hdr->size < handler->pkt_sz2) {
 		dev_err(dev, "bad packet size (%d should be %d, pkt type:%x)\n",

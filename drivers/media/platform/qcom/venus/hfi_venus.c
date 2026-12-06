@@ -402,6 +402,9 @@ static int venus_iface_cmdq_write_nolock(struct venus_hfi_device *hdev,
 
 	cmd_packet = (struct hfi_pkt_hdr *)pkt;
 	hdev->last_packet_type = cmd_packet->pkt_type;
+	/* dynamic debug only: the command stream as the firmware sees it */
+	dev_dbg(dev, VDBGL "cmd %x: %*ph\n", cmd_packet->pkt_type,
+		(int)min_t(u32, cmd_packet->size, 40), pkt);
 
 	queue = &hdev->queues[IFACEQ_CMD_IDX];
 
