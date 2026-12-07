@@ -63,6 +63,8 @@ struct ocmem {
 	bool interleaved;
 	struct ocmem_region *regions;
 	unsigned long active_allocations;
+	/* the graphics allocation, re-applied when deep sleep has reset OCMEM */
+	struct ocmem_buf *gfx_buf;
 };
 
 #define OCMEM_MIN_ALIGN				SZ_64K
@@ -92,7 +94,8 @@ struct ocmem {
 #define OCMEM_REG_GEN_STATUS			0x0000000c
 
 #define OCMEM_REG_PSGSC_STATUS			0x00000038
-#define OCMEM_REG_PSGSC_CTL(i0)			(0x0000003c + 0x1*(i0))
+/* one 32-bit control register per region: 0x3c, 0x40, 0x44 */
+#define OCMEM_REG_PSGSC_CTL(i0)			(0x0000003c + 0x4*(i0))
 
 #define OCMEM_PSGSC_CTL_MACRO0_MODE(val)	FIELD_PREP(0x00000007, (val))
 #define OCMEM_PSGSC_CTL_MACRO1_MODE(val)	FIELD_PREP(0x00000070, (val))
@@ -107,6 +110,14 @@ static inline void ocmem_write(struct ocmem *ocmem, u32 reg, u32 data)
 static inline u32 ocmem_read(struct ocmem *ocmem, u32 reg)
 {
 	return readl(ocmem->mmio + reg);
+}
+
+static u32 region_psgsc_ctl(struct ocmem_region *region)
+{
+	return OCMEM_PSGSC_CTL_MACRO0_MODE(region->macro_state[0]) |
+		OCMEM_PSGSC_CTL_MACRO1_MODE(region->macro_state[1]) |
+		OCMEM_PSGSC_CTL_MACRO2_MODE(region->macro_state[2]) |
+		OCMEM_PSGSC_CTL_MACRO3_MODE(region->macro_state[3]);
 }
 
 static void update_ocmem(struct ocmem *ocmem)
@@ -128,16 +139,20 @@ static void update_ocmem(struct ocmem *ocmem)
 	}
 
 	for (i = 0; i < ocmem->config->num_regions; i++) {
-		struct ocmem_region *region = &ocmem->regions[i];
-		u32 data;
-
-		data = OCMEM_PSGSC_CTL_MACRO0_MODE(region->macro_state[0]) |
-			OCMEM_PSGSC_CTL_MACRO1_MODE(region->macro_state[1]) |
-			OCMEM_PSGSC_CTL_MACRO2_MODE(region->macro_state[2]) |
-			OCMEM_PSGSC_CTL_MACRO3_MODE(region->macro_state[3]);
-
-		ocmem_write(ocmem, OCMEM_REG_PSGSC_CTL(i), data);
+		ocmem_write(ocmem, OCMEM_REG_PSGSC_CTL(i),
+			    region_psgsc_ctl(&ocmem->regions[i]));
 	}
+}
+
+static int ocmem_assign_gfx(struct ocmem *ocmem, struct ocmem_buf *buf)
+{
+	if (qcom_scm_ocmem_lock_available())
+		return qcom_scm_ocmem_lock(QCOM_SCM_OCMEM_GRAPHICS_ID,
+					   buf->offset, buf->len, WIDE_MODE);
+
+	ocmem_write(ocmem, OCMEM_REG_GFX_MPU_START, buf->offset);
+	ocmem_write(ocmem, OCMEM_REG_GFX_MPU_END, buf->offset + buf->len);
+	return 0;
 }
 
 static unsigned long phys_to_offset(struct ocmem *ocmem,
@@ -237,22 +252,17 @@ struct ocmem_buf *ocmem_allocate(struct ocmem *ocmem, enum ocmem_client client,
 
 	update_range(ocmem, buf, CORE_ON, WIDE_MODE);
 
-	if (qcom_scm_ocmem_lock_available()) {
-		ret = qcom_scm_ocmem_lock(QCOM_SCM_OCMEM_GRAPHICS_ID,
-					  buf->offset, buf->len, WIDE_MODE);
-		if (ret) {
-			dev_err(ocmem->dev, "could not lock: %d\n", ret);
-			ret = -EINVAL;
-			goto err_unlock;
-		}
-	} else {
-		ocmem_write(ocmem, OCMEM_REG_GFX_MPU_START, buf->offset);
-		ocmem_write(ocmem, OCMEM_REG_GFX_MPU_END,
-			    buf->offset + buf->len);
+	ret = ocmem_assign_gfx(ocmem, buf);
+	if (ret) {
+		dev_err(ocmem->dev, "could not lock: %d\n", ret);
+		ret = -EINVAL;
+		goto err_unlock;
 	}
 
 	dev_dbg(ocmem->dev, "using %ldK of OCMEM at 0x%08lx for client %d\n",
 		size / 1024, buf->addr, client);
+
+	ocmem->gfx_buf = buf;
 
 	return_ptr(buf);
 
@@ -270,6 +280,7 @@ void ocmem_free(struct ocmem *ocmem, enum ocmem_client client,
 	if (WARN_ON(client != OCMEM_GRAPHICS))
 		return;
 
+	ocmem->gfx_buf = NULL;
 	update_range(ocmem, buf, CLK_OFF, MODE_DEFAULT);
 
 	if (qcom_scm_ocmem_lock_available()) {
@@ -418,6 +429,58 @@ static void ocmem_dev_remove(struct platform_device *pdev)
 	clk_disable_unprepare(ocmem->iface_clk);
 }
 
+/*
+ * The RPM deep sleep (vdd_min, L2 off) resets the OCMEM controller: every
+ * PSGSC macro reads back CLK_OFF and the TZ security config / graphics lock
+ * are gone. The allocation is only set up once at the GPU's first use, so the
+ * A330 then renders through a GMEM that no longer exists (all zeros, the screen
+ * shows nothing). The downstream driver re-applied the secure config and the
+ * lock on every map; do the same when the hardware no longer holds the state.
+ */
+static int ocmem_resume(struct device *dev)
+{
+	struct ocmem *ocmem = dev_get_drvdata(dev);
+	struct ocmem_buf *buf = ocmem->gfx_buf;
+	bool lost = false;
+	int i, ret;
+
+	if (!buf)
+		return 0;
+
+	for (i = 0; i < ocmem->config->num_regions; i++)
+		if (ocmem_read(ocmem, OCMEM_REG_PSGSC_CTL(i)) !=
+		    region_psgsc_ctl(&ocmem->regions[i]))
+			lost = true;
+	if (!lost)
+		return 0;
+
+	dev_info_ratelimited(dev, "state lost in sleep (psgsc %08x %08x %08x), restoring\n",
+			     ocmem_read(ocmem, OCMEM_REG_PSGSC_CTL(0)),
+			     ocmem_read(ocmem, OCMEM_REG_PSGSC_CTL(1)),
+			     ocmem_read(ocmem, OCMEM_REG_PSGSC_CTL(2)));
+
+	if (qcom_scm_restore_sec_cfg_available()) {
+		ret = qcom_scm_restore_sec_cfg(QCOM_SCM_OCMEM_DEV_ID, 0);
+		if (ret)
+			dev_err(dev, "could not restore secure configuration: %d\n", ret);
+	}
+
+	update_ocmem(ocmem);
+
+	ret = ocmem_assign_gfx(ocmem, buf);
+	if (ret && qcom_scm_ocmem_lock_available()) {
+		/* TZ may still hold the old lock: release it and lock again */
+		qcom_scm_ocmem_unlock(QCOM_SCM_OCMEM_GRAPHICS_ID, buf->offset, buf->len);
+		ret = ocmem_assign_gfx(ocmem, buf);
+	}
+	if (ret)
+		dev_err(dev, "could not lock graphics region again: %d\n", ret);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(ocmem_pm_ops, NULL, ocmem_resume);
+
 static const struct ocmem_config ocmem_8226_config = {
 	.num_regions = 1,
 	.macro_size = SZ_128K,
@@ -442,6 +505,7 @@ static struct platform_driver ocmem_driver = {
 	.driver = {
 		.name = "ocmem",
 		.of_match_table = ocmem_of_match,
+		.pm = pm_sleep_ptr(&ocmem_pm_ops),
 	},
 };
 
