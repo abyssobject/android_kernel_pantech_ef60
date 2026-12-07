@@ -726,6 +726,39 @@ static void venus_core_shutdown(struct platform_device *pdev)
 	pm_runtime_put_sync(core->dev);
 }
 
+/*
+ * No interrupt handling while the core is unclocked. The hard handler reads
+ * WRAPPER_INTR_STATUS and the thread rings CPU_IC_SOFTINT; either one on a
+ * core whose clocks are off stalls the bus, and the CPU that does it never
+ * runs again (no tick, no IPI). On MSM8974 that stopped one CPU three times
+ * on 12-07, each time when the decoder suspended after its 2 s autosuspend
+ * delay and the next session resumed it at once. The vendor driver disabled
+ * the interrupt the same way between the TZ suspend and the clocks going off
+ * (venus_hfi_power_off()) and enabled it once powered again.
+ *
+ * During the system error recovery the interrupt is already off and the
+ * recovery work holds core->lock, which the interrupt thread may wait for
+ * (venus_event_notify()): do not wait for the handlers then.
+ */
+static void venus_irq_off(struct venus_core *core)
+{
+	if (core->irq_off)
+		return;
+	core->irq_off = true;
+	if (test_bit(0, &core->sys_error))
+		disable_irq_nosync(core->irq);
+	else
+		disable_irq(core->irq);
+}
+
+static void venus_irq_on(struct venus_core *core)
+{
+	if (!core->irq_off)
+		return;
+	core->irq_off = false;
+	enable_irq(core->irq);
+}
+
 static __maybe_unused int venus_runtime_suspend(struct device *dev)
 {
 	struct venus_core *core = dev_get_drvdata(dev);
@@ -736,10 +769,14 @@ static __maybe_unused int venus_runtime_suspend(struct device *dev)
 	if (ret)
 		return ret;
 
+	venus_irq_off(core);
+
 	if (pm_ops->core_power) {
 		ret = pm_ops->core_power(core, POWER_OFF);
-		if (ret)
+		if (ret) {
+			venus_irq_on(core);
 			return ret;
+		}
 	}
 
 	ret = icc_set_bw(core->cpucfg_path, 0, 0);
@@ -757,6 +794,7 @@ err_video_path:
 err_cpucfg_path:
 	if (pm_ops->core_power)
 		pm_ops->core_power(core, POWER_ON);
+	venus_irq_on(core);
 
 	return ret;
 }
@@ -800,6 +838,8 @@ static __maybe_unused int venus_runtime_resume(struct device *dev)
 		if (ret)
 			return ret;
 	}
+
+	venus_irq_on(core);
 
 	return hfi_core_resume(core, false);
 }
