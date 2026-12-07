@@ -52,8 +52,11 @@
 		i2c3 = &blsp2_i2c3;
 	};
 
+	/*
+	 * No stdout-path: the UART is not connected on retail units and a console on it costs
+	 * ~9 ms with interrupts off per kernel message (see ef60_android.config).
+	 */
 	chosen {
-		stdout-path = "serial0:115200n8";
 	};
 
 	reserved-memory {
