@@ -355,9 +355,23 @@ int wcn36xx_rx_skb(struct wcn36xx *wcn, struct sk_buff *skb)
 	status.antenna = 1;
 	status.flag = 0;
 	status.rx_flags = 0;
-	status.flag |= RX_FLAG_IV_STRIPPED |
-		       RX_FLAG_MMIC_STRIPPED |
-		       RX_FLAG_DECRYPTED;
+	/*
+	 * The DPU decrypts data frames only. A protected (802.11w robust)
+	 * management frame arrives as it was sent, CCMP header and MIC
+	 * included: leave it to mac80211 to decrypt and check.
+	 */
+	if (ieee80211_is_mgmt(hdr->frame_control) &&
+	    ieee80211_has_protected(hdr->frame_control)) {
+		if (!wcn->pmf_rx_seen) {
+			wcn->pmf_rx_seen = true;
+			wcn36xx_info("protected mgmt frame %04x from %pM (dpu_ne %u), software decrypt\n",
+				     fc, hdr->addr2, bd->dpu_ne);
+		}
+	} else {
+		status.flag |= RX_FLAG_IV_STRIPPED |
+			       RX_FLAG_MMIC_STRIPPED |
+			       RX_FLAG_DECRYPTED;
+	}
 
 	wcn36xx_dbg(WCN36XX_DBG_RX, "status.flags=%x\n", status.flag);
 

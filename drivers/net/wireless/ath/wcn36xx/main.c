@@ -752,6 +752,17 @@ static int wcn36xx_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			 key_conf->key,
 			 key_conf->keylen);
 
+	switch (key_conf->cipher) {
+	case WLAN_CIPHER_SUITE_AES_CMAC:
+	case WLAN_CIPHER_SUITE_BIP_CMAC_256:
+	case WLAN_CIPHER_SUITE_BIP_GMAC_128:
+	case WLAN_CIPHER_SUITE_BIP_GMAC_256:
+		/* IGTK: BIP is done by mac80211 in software */
+		return -EOPNOTSUPP;
+	default:
+		break;
+	}
+
 	mutex_lock(&wcn->conf_mutex);
 
 	switch (key_conf->cipher) {
@@ -792,6 +803,13 @@ static int wcn36xx_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		}
 
 		if (IEEE80211_KEY_FLAG_PAIRWISE & key_conf->flags) {
+			/*
+			 * Robust management frames (802.11w): the frames are
+			 * sent through the management path, which the DPU does
+			 * not encrypt, so mac80211 protects them in software.
+			 */
+			if (key_conf->cipher == WLAN_CIPHER_SUITE_CCMP)
+				key_conf->flags |= IEEE80211_KEY_FLAG_SW_MGMT_TX;
 			sta_priv->is_data_encrypted = true;
 			/* Reconfigure bss with encrypt_type */
 			if (NL80211_IFTYPE_STATION == vif->type) {
@@ -1672,8 +1690,19 @@ static int wcn36xx_init_ieee80211(struct wcn36xx *wcn)
 		WLAN_CIPHER_SUITE_WEP104,
 		WLAN_CIPHER_SUITE_TKIP,
 		WLAN_CIPHER_SUITE_CCMP,
+		/* 802.11w group management ciphers, in mac80211 software */
+		WLAN_CIPHER_SUITE_AES_CMAC,
+		WLAN_CIPHER_SUITE_BIP_CMAC_256,
+		WLAN_CIPHER_SUITE_BIP_GMAC_128,
+		WLAN_CIPHER_SUITE_BIP_GMAC_256,
 	};
 
+	/*
+	 * Protected management frames (WPA3-SAE needs them): robust frames
+	 * are protected by mac80211 (SW_MGMT_TX, software BIP), the data
+	 * path keeps the hardware keys.
+	 */
+	ieee80211_hw_set(wcn->hw, MFP_CAPABLE);
 	ieee80211_hw_set(wcn->hw, TIMING_BEACON_ONLY);
 	ieee80211_hw_set(wcn->hw, AMPDU_AGGREGATION);
 	ieee80211_hw_set(wcn->hw, SUPPORTS_PS);

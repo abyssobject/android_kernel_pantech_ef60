@@ -223,6 +223,8 @@ struct wcn36xx {
 	u8			fw_minor;
 	u8			fw_major;
 	u32			fw_feat_caps[WCN36XX_HAL_CAPS_SIZE];
+	/* the first protected management frame was reported (802.11w) */
+	bool			pmf_rx_seen;
 	bool			is_pronto;
 	bool			is_pronto_v3;
 
