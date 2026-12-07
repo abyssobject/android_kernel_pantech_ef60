@@ -768,21 +768,6 @@ static int vdec_output_conf(struct venus_inst *inst)
 	u32 height = inst->height;
 	u32 out_fmt, out2_fmt;
 	bool ubwc = false;
-	/*
-	 * HFI 1xx while the firmware waits after a sequence change ("not
-	 * sufficient resources" and, with continue data transfer off, every
-	 * other sequence change): the MSM8974 firmware rejects the continue
-	 * data transfer, uncompressed format and buffer alloc mode properties
-	 * in that state ("[H264d] Error in the vdec state for property
-	 * 0x1203001/0x1003/0x201008 setup", once per session and per
-	 * resolution change) and keeps the values it took when the session
-	 * started (vdec_start_output()). None of them can change in between
-	 * (1xx has no UBWC or 10-bit output, the dynamic mode depends on the
-	 * core only), so do not send them; the vendor driver did not send
-	 * them on a port reconfiguration either.
-	 */
-	bool in_seq_wait = core->res->hfi_version == HFI_VERSION_1XX &&
-			   inst->reconfig;
 	u32 ptype;
 	int ret;
 
@@ -790,7 +775,7 @@ static int vdec_output_conf(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
-	if (core->res->hfi_version == HFI_VERSION_1XX && !in_seq_wait) {
+	if (core->res->hfi_version == HFI_VERSION_1XX) {
 		/*
 		 * With "continue data transfer" on, the firmware does not wait
 		 * after a sequence change that fits the current buffers: it
@@ -845,12 +830,10 @@ static int vdec_output_conf(struct venus_inst *inst)
 		inst->dpb_fmt = 0;
 	}
 
-	if (!in_seq_wait) {
-		ret = venus_helper_set_raw_format(inst, inst->opb_fmt,
-						  inst->opb_buftype);
-		if (ret)
-			return ret;
-	}
+	ret = venus_helper_set_raw_format(inst, inst->opb_fmt,
+					  inst->opb_buftype);
+	if (ret)
+		return ret;
 
 	ret = venus_helper_set_format_constraints(inst);
 	if (ret)
@@ -907,11 +890,9 @@ static int vdec_output_conf(struct venus_inst *inst)
 		}
 	}
 
-	if (!in_seq_wait) {
-		ret = venus_helper_set_dyn_bufmode(inst);
-		if (ret)
-			return ret;
-	}
+	ret = venus_helper_set_dyn_bufmode(inst);
+	if (ret)
+		return ret;
 
 	return 0;
 }
