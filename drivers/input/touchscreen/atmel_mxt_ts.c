@@ -3235,7 +3235,49 @@ static DEVICE_ATTR(hw_version, S_IRUGO, mxt_hw_version_show, NULL);
 static DEVICE_ATTR(object, S_IRUGO, mxt_object_show, NULL);
 static DEVICE_ATTR(update_fw, S_IWUSR, NULL, mxt_update_fw_store);
 
+static void mxt_update_power(struct mxt_data *data);
+
+/*
+ * The wake gesture switch. It is the device's wakeup setting (power/wakeup),
+ * but written here it takes effect at once, also while the panel is off:
+ * nothing tells the driver about a write to power/wakeup.
+ */
+static ssize_t wake_gesture_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", device_may_wakeup(dev));
+}
+
+static ssize_t wake_gesture_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct mxt_data *data = dev_get_drvdata(dev);
+	bool enable;
+	int error;
+
+	error = kstrtobool(buf, &enable);
+	if (error)
+		return error;
+
+	if (!device_can_wakeup(dev))
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&data->power_lock);
+
+	error = device_set_wakeup_enable(dev, enable);
+	if (error)
+		return error;
+
+	mxt_update_power(data);
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(wake_gesture);
+
 static struct attribute *mxt_attrs[] = {
+	&dev_attr_wake_gesture.attr,
 	&dev_attr_fw_version.attr,
 	&dev_attr_hw_version.attr,
 	&dev_attr_object.attr,
