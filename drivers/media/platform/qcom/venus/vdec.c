@@ -942,6 +942,38 @@ static int vdec_num_buffers(struct venus_inst *inst, unsigned int *in_num,
 	return 0;
 }
 
+/*
+ * HFI 1xx: how many capture buffers vb2 must have before it starts the queue.
+ *
+ * When vdec_start_capture() configures the session (first start, or after a
+ * source change) the firmware is told the number of output buffers and stops
+ * with a fatal error if they are not all there when it goes on: every buffer
+ * of the queue has to be queued first.
+ *
+ * After a flush (seek) of a session that is decoding, the buffers are the ones
+ * the firmware already knows and vdec_start_capture() only hands them back. A
+ * client cannot return all of them then: the frame on the display stays with
+ * the display until the next one is shown. Waiting for the full set would
+ * never end (Android: playback frozen after every seek, the decoder idle with
+ * the input queued and no capture buffer).
+ *
+ * Called with the queue lock held (queue_setup, start/stop_streaming), which
+ * is the lock vb2 reads min_queued_buffers under.
+ */
+static void vdec_v1_set_cap_min_queued(struct venus_inst *inst)
+{
+	struct vb2_queue *q;
+
+	if (!IS_V1(inst->core) || !inst->m2m_ctx)
+		return;
+
+	q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+	if (inst->codec_state == VENUS_DEC_STATE_DECODING && !inst->reconfig)
+		q->min_queued_buffers = 0;
+	else
+		q->min_queued_buffers = vb2_get_num_buffers(q);
+}
+
 static int vdec_queue_setup(struct vb2_queue *q,
 			    unsigned int *num_buffers, unsigned int *num_planes,
 			    unsigned int sizes[], struct device *alloc_devs[])
@@ -1026,7 +1058,8 @@ static int vdec_queue_setup(struct vb2_queue *q,
 		 * Android's V4L2 Codec2 decoder calls STREAMON on an empty
 		 * CAPTURE queue: the MSM8974 firmware then stops with a fatal
 		 * error (vbuffer.c). Let vb2 start the queue once every buffer
-		 * has been queued.
+		 * has been queued. (Not after a flush of a decoding session:
+		 * vdec_v1_set_cap_min_queued().)
 		 */
 		if (IS_V1(inst->core))
 			q->min_queued_buffers = *num_buffers;
@@ -1304,6 +1337,7 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret)
 		goto error;
 
+	vdec_v1_set_cap_min_queued(inst);
 	mutex_unlock(&inst->lock);
 	return 0;
 
@@ -1422,6 +1456,7 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 		inst->streamon_cap = 0;
 
 unlock:
+	vdec_v1_set_cap_min_queued(inst);
 	mutex_unlock(&inst->lock);
 }
 
