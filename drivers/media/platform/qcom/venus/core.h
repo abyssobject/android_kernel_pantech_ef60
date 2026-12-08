@@ -10,6 +10,7 @@
 #include <linux/bitops.h>
 #include <linux/dma-mapping.h>
 #include <linux/list.h>
+#include <linux/notifier.h>
 #include <media/videobuf2-v4l2.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -237,6 +238,8 @@ struct venus_core {
 	unsigned int error;
 	unsigned long sys_error;
 	bool irq_off;	/* interrupt disabled by venus_runtime_suspend() */
+	struct notifier_block pd_nb;	/* HFI 1xx: power domain on/off */
+	bool pd_cycled;	/* the domain went off (block reset) since the last resume */
 	wait_queue_head_t sys_err_done;
 	const struct hfi_core_ops *core_ops;
 	const struct venus_pm_ops *pm_ops;

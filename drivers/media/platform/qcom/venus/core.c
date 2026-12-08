@@ -579,6 +579,13 @@ static int venus_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, core);
 
+	if (IS_V1(core)) {
+		core->pd_nb.notifier_call = venus_pd_notify;
+		core->pd_cycled = true;
+		if (dev_pm_genpd_add_notifier(dev, &core->pd_nb))
+			core->pd_nb.notifier_call = NULL;
+	}
+
 	pm_runtime_enable(dev);
 
 	ret = pm_runtime_get_sync(dev);
@@ -669,6 +676,8 @@ err_runtime_disable:
 	pm_runtime_put_noidle(dev);
 	pm_runtime_disable(dev);
 	pm_runtime_set_suspended(dev);
+	if (core->pd_nb.notifier_call)
+		dev_pm_genpd_remove_notifier(dev);
 	v4l2_device_unregister(&core->v4l2_dev);
 err_hfi_destroy:
 	hfi_destroy(core);
@@ -703,6 +712,8 @@ static void venus_remove(struct platform_device *pdev)
 
 	pm_runtime_put_sync(dev);
 	pm_runtime_disable(dev);
+	if (core->pd_nb.notifier_call)
+		dev_pm_genpd_remove_notifier(dev);
 
 	if (pm_ops->core_put)
 		pm_ops->core_put(core);
@@ -751,6 +762,24 @@ static void venus_irq_off(struct venus_core *core)
 		disable_irq_nosync(core->irq);
 	else
 		disable_irq(core->irq);
+}
+
+/*
+ * HFI 1xx (MSM8974): the VENUS0 GDSC keeps the rail and asserts the block
+ * reset while the domain is off. The Venus IOMMU shares the domain and is
+ * suspended after the core, asynchronously, so the core can be resumed
+ * without the domain having been off. Record which kind of resume it is for
+ * the stall recorder ("rpm_resume:power_on 1" = after a reset).
+ */
+static int venus_pd_notify(struct notifier_block *nb, unsigned long action,
+			   void *data)
+{
+	struct venus_core *core = container_of(nb, struct venus_core, pd_nb);
+
+	if (action == GENPD_NOTIFY_OFF)
+		WRITE_ONCE(core->pd_cycled, true);
+
+	return NOTIFY_OK;
 }
 
 static void venus_irq_on(struct venus_core *core)
@@ -840,7 +869,10 @@ static __maybe_unused int venus_runtime_resume(struct device *dev)
 		return ret;
 
 	if (pm_ops->core_power) {
-		trace_ef60_venus_step("rpm_resume:power_on", 0);
+		/* 1: the domain was off (block reset) since the last resume */
+		trace_ef60_venus_step("rpm_resume:power_on",
+				      READ_ONCE(core->pd_cycled));
+		WRITE_ONCE(core->pd_cycled, false);
 		ret = pm_ops->core_power(core, POWER_ON);
 		trace_ef60_venus_step("rpm_resume:power_on_done", ret);
 		if (ret)

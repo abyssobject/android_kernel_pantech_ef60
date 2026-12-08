@@ -659,11 +659,36 @@ static int venus_power_off(struct venus_hfi_device *hdev)
 	if (ret)
 		return ret;
 
-	trace_ef60_venus_step("hfi_off:halt_axi", 0);
-	ret = venus_halt_axi(hdev);
-	trace_ef60_venus_step("hfi_off:done", ret);
-	if (ret)
-		return ret;
+	/*
+	 * HFI 1xx (MSM8974): no AXI halt for a power collapse.
+	 *
+	 * Nothing in the resume path takes VBIF_AXI_HALT_CTRL0.HALT_REQ back;
+	 * it only goes away with the block reset that the VENUS0 GDSC asserts
+	 * when the power domain goes off. On this SoC the Venus IOMMU sits in
+	 * the same domain and is suspended asynchronously (supplier link, pm
+	 * workqueue) after the core, so a session that starts right after the
+	 * core suspended resumes it with the domain still on: no reset, the
+	 * halt request still set, and TZ restarts the firmware behind a halted
+	 * bus port. That is the window (2.0 .. 2.3 s after the last use, where
+	 * vdec_queue_setup()'s pm_runtime_put_sync() suspends in place and
+	 * STREAMON resumes within a millisecond) in which the saved CPU stalls
+	 * of 12-07 and 12-08 began.
+	 *
+	 * The vendor driver never halts the port for a power collapse
+	 * (venus_hfi_power_off(): TZ suspend, clocks, GDSC); it does so only
+	 * before unloading the firmware. The firmware has acknowledged
+	 * PC_READY and TZ has suspended the core by now, so no transaction is
+	 * in flight.
+	 */
+	if (IS_V1(hdev->core)) {
+		trace_ef60_venus_step("hfi_off:no_halt", 0);
+	} else {
+		trace_ef60_venus_step("hfi_off:halt_axi", 0);
+		ret = venus_halt_axi(hdev);
+		trace_ef60_venus_step("hfi_off:done", ret);
+		if (ret)
+			return ret;
+	}
 
 	hdev->power_enabled = false;
 
