@@ -23,11 +23,13 @@
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/of.h>
+#include <linux/pm_wakeup.h>
 #include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/regulator/consumer.h>
 #include <linux/gpio/consumer.h>
 #include <linux/unaligned.h>
+#include <drm/drm_panel.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-ioctl.h>
 #include <media/videobuf2-v4l2.h>
@@ -103,6 +105,28 @@ struct t7_config {
 
 #define MXT_POWER_CFG_RUN		0
 #define MXT_POWER_CFG_DEEPSLEEP		1
+
+/*
+ * Wake gesture ("gate"): while the panel is off and the device may wake the
+ * system, the controller keeps scanning at a slow idle rate instead of going
+ * to deep sleep, and a double tap is reported as KEY_WAKEUP.
+ * T7: IDLEACQINT / ACTVACQINT in ms, ACTV2IDLETO in units of 200 ms.
+ */
+#define MXT_T7_ACTV2IDLETO		2
+#define MXT_GATE_IDLE_MS		40
+#define MXT_GATE_ACTIVE_MS		16
+#define MXT_GATE_ACTV2IDLETO		2
+#define MXT_GATE_TAP_MAX_MS		250	/* down to up of one tap */
+#define MXT_GATE_GAP_MAX_MS		500	/* first up to second down */
+#define MXT_GATE_FIRST_TAP_AWAKE_MS	700	/* stay up for the second tap */
+#define MXT_GATE_WAKE_AWAKE_MS		1000	/* let userspace see the key */
+
+enum mxt_power_state {
+	MXT_PS_UNKNOWN,
+	MXT_PS_STOPPED,
+	MXT_PS_RUN,
+	MXT_PS_GATE,
+};
 
 /* MXT_TOUCH_MULTI_T9 field */
 #define MXT_T9_CTRL		0
@@ -358,6 +382,35 @@ struct mxt_data {
 	u32 wakeup_method;
 
 	struct touchscreen_properties prop;
+
+	/*
+	 * Power state. power_lock protects opened, panel_on, power_state,
+	 * gate_suspended and the transitions between the states.
+	 */
+	struct mutex power_lock;
+	struct drm_panel_follower panel_follower;
+	bool is_panel_follower;
+	bool opened;
+	bool panel_on;
+	bool gate_suspended;
+	bool gate_irq_wake;
+	enum mxt_power_state power_state;
+	u8 t7_actv2idleto;
+	u16 T15_address;
+	u8 t15_ctrl;
+
+	/* Double tap detection; written by the interrupt thread only */
+	bool gate;
+	struct {
+		unsigned long touching;	/* bitmap of touch ids that are down */
+		bool tracking;
+		bool have_tap;
+		int id;
+		ktime_t down;
+		ktime_t last_up;
+		u16 x0, y0;
+		u16 tap_x, tap_y;
+	} dt;
 };
 
 struct mxt_vb2_buffer {
@@ -1023,6 +1076,115 @@ static void mxt_proc_t100_message(struct mxt_data *data, u8 *message)
 	data->update_input = true;
 }
 
+/*
+ * The panel is off and the controller scans slowly (see mxt_gate_enter()).
+ * Nothing is reported as a touch; two short taps of one finger close to each
+ * other in time and place are reported as KEY_WAKEUP.
+ */
+static void mxt_gate_t100_message(struct mxt_data *data, u8 *message)
+{
+	struct device *dev = &data->client->dev;
+	struct input_dev *input_dev = data->input_dev;
+	unsigned int tap_slop = max(data->max_x, data->max_y) / 32;
+	unsigned int tap_dist = max(data->max_x, data->max_y) / 8;
+	ktime_t now = ktime_get_boottime();
+	u8 status = message[1];
+	u8 type = (status & MXT_T100_TYPE_MASK) >> 4;
+	u16 x, y;
+	int id;
+
+	id = message[0] - data->T100_reportid_min - 2;
+	if (id < 0 || id >= BITS_PER_LONG)
+		return;
+
+	x = get_unaligned_le16(&message[2]);
+	y = get_unaligned_le16(&message[4]);
+
+	dev_dbg(dev, "gate: [%d] status %02x x:%u y:%u\n", id, status, x, y);
+
+	if (status & MXT_T100_DETECT) {
+		if (type == MXT_T100_TYPE_HOVERING_FINGER)
+			return;
+
+		if (type != MXT_T100_TYPE_FINGER &&
+		    type != MXT_T100_TYPE_GLOVE) {
+			/* A palm, a face, a pocket: not a tap */
+			data->dt.touching |= BIT(id);
+			data->dt.tracking = false;
+			data->dt.have_tap = false;
+			return;
+		}
+
+		if (!(data->dt.touching & BIT(id))) {
+			data->dt.touching |= BIT(id);
+
+			if (hweight_long(data->dt.touching) > 1) {
+				data->dt.tracking = false;
+				data->dt.have_tap = false;
+				return;
+			}
+
+			data->dt.tracking = true;
+			data->dt.id = id;
+			data->dt.down = now;
+			data->dt.x0 = x;
+			data->dt.y0 = y;
+
+			/*
+			 * The system may be on its way into suspend; the
+			 * release has to be read before it gets there.
+			 */
+			pm_wakeup_event(dev, MXT_GATE_TAP_MAX_MS);
+		} else if (data->dt.tracking && id == data->dt.id &&
+			   (abs(x - data->dt.x0) > tap_slop ||
+			    abs(y - data->dt.y0) > tap_slop)) {
+			data->dt.tracking = false;
+			data->dt.have_tap = false;
+		}
+
+		return;
+	}
+
+	if (!(data->dt.touching & BIT(id)))
+		return;
+
+	data->dt.touching &= ~BIT(id);
+
+	if (!data->dt.tracking || id != data->dt.id)
+		return;
+
+	data->dt.tracking = false;
+
+	if (ktime_ms_delta(now, data->dt.down) > MXT_GATE_TAP_MAX_MS) {
+		data->dt.have_tap = false;
+		return;
+	}
+
+	if (data->dt.have_tap &&
+	    ktime_ms_delta(data->dt.down, data->dt.last_up) <=
+						MXT_GATE_GAP_MAX_MS &&
+	    abs(data->dt.x0 - data->dt.tap_x) <= tap_dist &&
+	    abs(data->dt.y0 - data->dt.tap_y) <= tap_dist) {
+		data->dt.have_tap = false;
+
+		dev_dbg(dev, "double tap at %u,%u\n", data->dt.x0, data->dt.y0);
+
+		pm_wakeup_event(dev, MXT_GATE_WAKE_AWAKE_MS);
+		input_report_key(input_dev, KEY_WAKEUP, 1);
+		input_sync(input_dev);
+		input_report_key(input_dev, KEY_WAKEUP, 0);
+		input_sync(input_dev);
+		return;
+	}
+
+	data->dt.have_tap = true;
+	data->dt.last_up = now;
+	data->dt.tap_x = data->dt.x0;
+	data->dt.tap_y = data->dt.y0;
+
+	pm_wakeup_event(dev, MXT_GATE_FIRST_TAP_AWAKE_MS);
+}
+
 static int mxt_proc_message(struct mxt_data *data, u8 *message)
 {
 	u8 report_id = message[0];
@@ -1038,6 +1200,12 @@ static int mxt_proc_message(struct mxt_data *data, u8 *message)
 		 * is not yet registered.
 		 */
 		mxt_dump_message(data, message);
+	} else if (data->gate) {
+		if (report_id >= data->T100_reportid_min &&
+		    report_id <= data->T100_reportid_max)
+			mxt_gate_t100_message(data, message);
+		else
+			mxt_dump_message(data, message);
 	} else if (report_id >= data->T9_reportid_min &&
 		   report_id <= data->T9_reportid_max) {
 		mxt_proc_t9_message(data, message);
@@ -1714,6 +1882,7 @@ static void mxt_free_object_table(struct mxt_data *data)
 	data->T9_reportid_max = 0;
 	data->T15_reportid_min = 0;
 	data->T15_reportid_max = 0;
+	data->T15_address = 0;
 	data->T18_address = 0;
 	data->T19_reportid = 0;
 	data->T44_address = 0;
@@ -1794,6 +1963,7 @@ static int mxt_parse_object_table(struct mxt_data *data,
 		case MXT_TOUCH_KEYARRAY_T15:
 			data->T15_reportid_min = min_id;
 			data->T15_reportid_max = max_id;
+			data->T15_address = object->start_address;
 			break;
 		case MXT_SPT_COMMSCONFIG_T18:
 			data->T18_address = object->start_address;
@@ -2206,6 +2376,11 @@ static int mxt_initialize_input_device(struct mxt_data *data)
 					     EV_KEY, data->t15_keymap[i]);
 	}
 
+	/* Double tap while the panel is off, see mxt_gate_t100_message() */
+	if (data->is_panel_follower &&
+	    data->multitouch == MXT_TOUCH_MULTITOUCHSCREEN_T100)
+		input_set_capability(input_dev, EV_KEY, KEY_WAKEUP);
+
 	input_set_drvdata(input_dev, data);
 
 	error = input_register_device(input_dev);
@@ -2318,6 +2493,14 @@ static int mxt_init_t7_power_cfg(struct mxt_data *data)
 	struct device *dev = &data->client->dev;
 	int error;
 	bool retry = false;
+
+	/* The wake gesture changes it while the panel is off */
+	error = __mxt_read_reg(data->client,
+			       data->T7_address + MXT_T7_ACTV2IDLETO,
+			       sizeof(data->t7_actv2idleto),
+			       &data->t7_actv2idleto);
+	if (error)
+		return error;
 
 recheck:
 	error = __mxt_read_reg(data->client, data->T7_address,
@@ -3104,11 +3287,137 @@ static void mxt_stop(struct mxt_data *data)
 	mxt_wakeup_toggle(data->client, false, false);
 }
 
+static bool mxt_wake_gesture_wanted(struct mxt_data *data)
+{
+	return data->is_panel_follower &&
+	       data->suspend_mode == MXT_SUSPEND_DEEP_SLEEP &&
+	       data->multitouch == MXT_TOUCH_MULTITOUCHSCREEN_T100 &&
+	       device_may_wakeup(&data->client->dev);
+}
+
+static void mxt_write_t7_all(struct mxt_data *data, u8 idle, u8 active,
+			     u8 actv2idleto)
+{
+	u8 cfg[3] = { idle, active, actv2idleto };
+	int error;
+
+	error = __mxt_write_reg(data->client, data->T7_address,
+				sizeof(cfg), cfg);
+	if (error)
+		dev_err(&data->client->dev, "T7 write failed: %d\n", error);
+}
+
+/*
+ * Panel off, wake gesture on: slow idle scan, no key array, nothing reported
+ * but the double tap. The interrupt stays enabled; it is quiesced only while
+ * the reporting mode changes.
+ */
+static void mxt_gate_enter(struct mxt_data *data, bool from_deep_sleep)
+{
+	struct input_dev *input_dev = data->input_dev;
+	int i;
+
+	disable_irq(data->irq);
+
+	mxt_wakeup_toggle(data->client, true, false);
+
+	/* Whatever is down now stays unseen: lift it */
+	for (i = 0; i < data->num_touchids; i++) {
+		input_mt_slot(input_dev, i);
+		input_mt_report_slot_inactive(input_dev);
+	}
+	for (i = 0; i < data->t15_num_keys; i++)
+		input_report_key(input_dev, data->t15_keymap[i], 0);
+	mxt_input_sync(data);
+	data->update_input = false;
+
+	if (data->T15_address &&
+	    !__mxt_read_reg(data->client, data->T15_address,
+			    sizeof(data->t15_ctrl), &data->t15_ctrl))
+		mxt_write_reg(data->client, data->T15_address, 0);
+	else
+		data->t15_ctrl = 0;
+
+	mxt_write_t7_all(data, MXT_GATE_IDLE_MS, MXT_GATE_ACTIVE_MS,
+			 MXT_GATE_ACTV2IDLETO);
+
+	if (from_deep_sleep)
+		mxt_t6_command(data, MXT_COMMAND_CALIBRATE, 1, false);
+
+	memset(&data->dt, 0, sizeof(data->dt));
+	data->gate = true;
+
+	enable_irq(data->irq);
+}
+
+/* Back to the configuration mxt_start() and mxt_stop() expect */
+static void mxt_gate_exit(struct mxt_data *data)
+{
+	disable_irq(data->irq);
+
+	data->gate = false;
+
+	if (data->t15_ctrl)
+		mxt_write_reg(data->client, data->T15_address, data->t15_ctrl);
+
+	mxt_write_t7_all(data, data->t7_cfg.idle, data->t7_cfg.active,
+			 data->t7_actv2idleto);
+
+	enable_irq(data->irq);
+}
+
+/* Called with power_lock held */
+static void mxt_update_power(struct mxt_data *data)
+{
+	enum mxt_power_state want;
+
+	if (!data->input_dev)
+		return;
+
+	if (!data->opened)
+		want = MXT_PS_STOPPED;
+	else if (data->panel_on)
+		want = MXT_PS_RUN;
+	else if (mxt_wake_gesture_wanted(data))
+		want = MXT_PS_GATE;
+	else
+		want = MXT_PS_STOPPED;
+
+	if (want == data->power_state)
+		return;
+
+	switch (want) {
+	case MXT_PS_RUN:
+		if (data->power_state == MXT_PS_GATE)
+			/* It never slept: no recalibration under a finger */
+			mxt_gate_exit(data);
+		else
+			mxt_start(data);
+		break;
+
+	case MXT_PS_GATE:
+		mxt_gate_enter(data, data->power_state != MXT_PS_RUN);
+		break;
+
+	case MXT_PS_STOPPED:
+	default:
+		if (data->power_state == MXT_PS_GATE)
+			mxt_gate_exit(data);
+		mxt_stop(data);
+		break;
+	}
+
+	data->power_state = want;
+}
+
 static int mxt_input_open(struct input_dev *dev)
 {
 	struct mxt_data *data = input_get_drvdata(dev);
 
-	mxt_start(data);
+	guard(mutex)(&data->power_lock);
+
+	data->opened = true;
+	mxt_update_power(data);
 
 	return 0;
 }
@@ -3117,8 +3426,44 @@ static void mxt_input_close(struct input_dev *dev)
 {
 	struct mxt_data *data = input_get_drvdata(dev);
 
-	mxt_stop(data);
+	guard(mutex)(&data->power_lock);
+
+	data->opened = false;
+	mxt_update_power(data);
 }
+
+static void mxt_set_panel_on(struct mxt_data *data, bool on)
+{
+	guard(mutex)(&data->power_lock);
+
+	data->panel_on = on;
+	mxt_update_power(data);
+}
+
+static int mxt_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct mxt_data *data = container_of(follower, struct mxt_data,
+					     panel_follower);
+
+	mxt_set_panel_on(data, true);
+
+	return 0;
+}
+
+static int mxt_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct mxt_data *data = container_of(follower, struct mxt_data,
+					     panel_follower);
+
+	mxt_set_panel_on(data, false);
+
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs mxt_panel_follower_funcs = {
+	.panel_prepared = mxt_panel_prepared,
+	.panel_unpreparing = mxt_panel_unpreparing,
+};
 
 static int mxt_parse_device_properties(struct mxt_data *data)
 {
@@ -3244,6 +3589,11 @@ static int mxt_probe(struct i2c_client *client)
 	init_completion(&data->bl_completion);
 	init_completion(&data->reset_completion);
 	init_completion(&data->crc_completion);
+	mutex_init(&data->power_lock);
+
+	/* Without a panel to follow the touchscreen is on whenever it is open */
+	data->is_panel_follower = drm_is_panel_follower(&client->dev);
+	data->panel_on = !data->is_panel_follower;
 
 	data->suspend_mode = dmi_check_system(chromebook_T9_suspend_dmi) ?
 		MXT_SUSPEND_T9_CTRL : MXT_SUSPEND_DEEP_SLEEP;
@@ -3333,6 +3683,21 @@ static int mxt_probe(struct i2c_client *client)
 	device_property_read_u32(&client->dev, "atmel,wakeup-method",
 				 &data->wakeup_method);
 
+	if (data->is_panel_follower) {
+		/*
+		 * Told when the panel goes on and off: the controller runs
+		 * with the panel and, with the panel off, either sleeps or
+		 * (power/wakeup enabled) waits for a double tap.
+		 */
+		data->panel_follower.funcs = &mxt_panel_follower_funcs;
+		error = devm_drm_panel_add_follower(&client->dev,
+						    &data->panel_follower);
+		if (error)
+			goto err_disable_regulators;
+
+		device_set_wakeup_capable(&client->dev, true);
+	}
+
 	error = mxt_initialize(data);
 	if (error)
 		goto err_disable_regulators;
@@ -3365,9 +3730,28 @@ static int mxt_suspend(struct device *dev)
 	if (!input_dev)
 		return 0;
 
-	scoped_guard(mutex, &input_dev->mutex) {
-		if (input_device_enabled(input_dev))
+	scoped_guard(mutex, &data->power_lock) {
+		/* power/wakeup may have changed since the panel went off */
+		mxt_update_power(data);
+
+		if (data->power_state == MXT_PS_GATE) {
+			/*
+			 * The controller keeps its slow scan and its
+			 * interrupt wakes the system. The interrupt itself
+			 * is disabled like in the other states (the irq core
+			 * arms a disabled wakeup interrupt for the suspend):
+			 * its thread must not run before mxt_resume(), the
+			 * I2C adapter resumes only shortly before that.
+			 */
+			data->gate_suspended = true;
+			data->gate_irq_wake = !enable_irq_wake(data->irq);
+			if (!data->gate_irq_wake)
+				dev_warn(dev, "interrupt cannot wake the system\n");
+		} else if (data->opened &&
+			   data->power_state != MXT_PS_STOPPED) {
 			mxt_stop(data);
+			data->power_state = MXT_PS_STOPPED;
+		}
 	}
 
 	disable_irq(data->irq);
@@ -3384,12 +3768,21 @@ static int mxt_resume(struct device *dev)
 	if (!input_dev)
 		return 0;
 
+	guard(mutex)(&data->power_lock);
+
+	if (data->gate_suspended) {
+		data->gate_suspended = false;
+		if (data->gate_irq_wake) {
+			disable_irq_wake(data->irq);
+			data->gate_irq_wake = false;
+		}
+	}
+
+	/* A message that woke the system is still pending and is read now */
 	enable_irq(data->irq);
 
-	scoped_guard(mutex, &input_dev->mutex) {
-		if (input_device_enabled(input_dev))
-			mxt_start(data);
-	}
+	/* Runs again unless the panel is off; then it stays as it is */
+	mxt_update_power(data);
 
 	return 0;
 }

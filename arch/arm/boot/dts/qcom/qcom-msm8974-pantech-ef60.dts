@@ -220,6 +220,15 @@
 		pinctrl-0 = <&touch_pin>;
 
 		/*
+		 * Follows the panel: scans while the panel is on; with the
+		 * panel off it is in deep sleep or, when power/wakeup is
+		 * enabled (Android: Tap to wake), in its slow idle scan
+		 * waiting for a double tap. Its supplies are its own (L10,
+		 * GPIO 94), nothing of the panel is kept on for it.
+		 */
+		panel = <&panel>;
+
+		/*
 		 * Capacitive menu / back keys below the panel: T15 key array
 		 * instance 0 (enabled in the chip's NVRAM exactly as the stock
 		 * driver writes it: CTRL 3, X 28..29, Y 17). Stock fw30 driver,
