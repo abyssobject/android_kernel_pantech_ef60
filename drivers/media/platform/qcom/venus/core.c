@@ -479,6 +479,24 @@ err_free_iova:
 	return ret;
 }
 
+/*
+ * HFI 1xx (MSM8974): the VENUS0 GDSC keeps the rail and asserts the block
+ * reset while the domain is off. The Venus IOMMU shares the domain and is
+ * suspended after the core, asynchronously, so the core can be resumed
+ * without the domain having been off. Record which kind of resume it is for
+ * the stall recorder ("rpm_resume:power_on 1" = after a reset).
+ */
+static int venus_pd_notify(struct notifier_block *nb, unsigned long action,
+			   void *data)
+{
+	struct venus_core *core = container_of(nb, struct venus_core, pd_nb);
+
+	if (action == GENPD_NOTIFY_OFF)
+		WRITE_ONCE(core->pd_cycled, true);
+
+	return NOTIFY_OK;
+}
+
 static int venus_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -762,24 +780,6 @@ static void venus_irq_off(struct venus_core *core)
 		disable_irq_nosync(core->irq);
 	else
 		disable_irq(core->irq);
-}
-
-/*
- * HFI 1xx (MSM8974): the VENUS0 GDSC keeps the rail and asserts the block
- * reset while the domain is off. The Venus IOMMU shares the domain and is
- * suspended after the core, asynchronously, so the core can be resumed
- * without the domain having been off. Record which kind of resume it is for
- * the stall recorder ("rpm_resume:power_on 1" = after a reset).
- */
-static int venus_pd_notify(struct notifier_block *nb, unsigned long action,
-			   void *data)
-{
-	struct venus_core *core = container_of(nb, struct venus_core, pd_nb);
-
-	if (action == GENPD_NOTIFY_OFF)
-		WRITE_ONCE(core->pd_cycled, true);
-
-	return NOTIFY_OK;
 }
 
 static void venus_irq_on(struct venus_core *core)
