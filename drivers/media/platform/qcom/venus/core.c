@@ -32,6 +32,8 @@
 #include "pm_helpers.h"
 #include "hfi_venus_io.h"
 
+#include <trace/events/ef60.h>
+
 static void venus_coredump(struct venus_core *core)
 {
 	struct device *dev;
@@ -765,14 +767,18 @@ static __maybe_unused int venus_runtime_suspend(struct device *dev)
 	const struct venus_pm_ops *pm_ops = core->pm_ops;
 	int ret;
 
+	trace_ef60_venus_step("rpm_suspend:hfi", 0);
 	ret = hfi_core_suspend(core);
 	if (ret)
 		return ret;
 
+	trace_ef60_venus_step("rpm_suspend:irq_off", 0);
 	venus_irq_off(core);
 
 	if (pm_ops->core_power) {
+		trace_ef60_venus_step("rpm_suspend:power_off", 0);
 		ret = pm_ops->core_power(core, POWER_OFF);
+		trace_ef60_venus_step("rpm_suspend:power_off_done", ret);
 		if (ret) {
 			venus_irq_on(core);
 			return ret;
@@ -834,14 +840,19 @@ static __maybe_unused int venus_runtime_resume(struct device *dev)
 		return ret;
 
 	if (pm_ops->core_power) {
+		trace_ef60_venus_step("rpm_resume:power_on", 0);
 		ret = pm_ops->core_power(core, POWER_ON);
+		trace_ef60_venus_step("rpm_resume:power_on_done", ret);
 		if (ret)
 			return ret;
 	}
 
 	venus_irq_on(core);
 
-	return hfi_core_resume(core, false);
+	trace_ef60_venus_step("rpm_resume:hfi", 0);
+	ret = hfi_core_resume(core, false);
+	trace_ef60_venus_step("rpm_resume:done", ret);
+	return ret;
 }
 
 static const struct dev_pm_ops venus_pm_ops = {

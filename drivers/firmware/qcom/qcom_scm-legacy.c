@@ -15,6 +15,9 @@
 
 #include "qcom_scm.h"
 
+#define CREATE_TRACE_POINTS
+#include <trace/events/ef60.h>
+
 static DEFINE_MUTEX(qcom_scm_lock);
 
 
@@ -174,7 +177,9 @@ int scm_legacy_call(struct device *dev, const struct qcom_scm_desc *desc,
 	smc.args[2] = cmd_phys;
 
 	mutex_lock(&qcom_scm_lock);
+	trace_ef60_scm(desc->svc, desc->cmd, 0, 0);
 	__scm_legacy_do(&smc, &smc_res);
+	trace_ef60_scm(desc->svc, desc->cmd, 1, smc_res.a0);
 	if (smc_res.a0)
 		ret = qcom_scm_remap_error(smc_res.a0);
 	mutex_unlock(&qcom_scm_lock);
@@ -231,10 +236,12 @@ int scm_legacy_call_atomic(struct device *unused,
 
 	BUG_ON(arglen > SCM_LEGACY_ATOMIC_N_REG_ARGS);
 
+	trace_ef60_scm(desc->svc, desc->cmd, 0, 0);
 	arm_smccc_smc(SCM_LEGACY_ATOMIC_ID(desc->svc, desc->cmd, arglen),
 		      (unsigned long)&context_id,
 		      desc->args[0], desc->args[1], desc->args[2],
 		      desc->args[3], desc->args[4], 0, &smc_res);
+	trace_ef60_scm(desc->svc, desc->cmd, 1, smc_res.a0);
 
 	if (res) {
 		res->result[0] = smc_res.a1;

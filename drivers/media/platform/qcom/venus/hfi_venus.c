@@ -19,6 +19,8 @@
 #include "hfi_venus_io.h"
 #include "firmware.h"
 
+#include <trace/events/ef60.h>
+
 #define HFI_MASK_QHDR_TX_TYPE		0xff000000
 #define HFI_MASK_QHDR_RX_TYPE		0x00ff0000
 #define HFI_MASK_QHDR_PRI_TYPE		0x0000ff00
@@ -422,6 +424,8 @@ static int venus_iface_cmdq_write_nolock(struct venus_hfi_device *hdev,
 		wmb();
 	}
 
+	trace_ef60_venus_cmd(cmd_packet->pkt_type, hdev->suspended,
+			     hdev->power_enabled, rx_req);
 	if (rx_req)
 		venus_soft_int(hdev);
 
@@ -650,11 +654,14 @@ static int venus_power_off(struct venus_hfi_device *hdev)
 	if (!hdev->power_enabled)
 		return 0;
 
+	trace_ef60_venus_step("hfi_off:tz_suspend", 0);
 	ret = venus_set_hw_state_suspend(hdev->core);
 	if (ret)
 		return ret;
 
+	trace_ef60_venus_step("hfi_off:halt_axi", 0);
 	ret = venus_halt_axi(hdev);
+	trace_ef60_venus_step("hfi_off:done", ret);
 	if (ret)
 		return ret;
 
@@ -670,11 +677,14 @@ static int venus_power_on(struct venus_hfi_device *hdev)
 	if (hdev->power_enabled)
 		return 0;
 
+	trace_ef60_venus_step("hfi_on:tz_resume", 0);
 	ret = venus_set_hw_state_resume(hdev->core);
 	if (ret)
 		goto err;
 
+	trace_ef60_venus_step("hfi_on:run", 0);
 	ret = venus_run(hdev);
+	trace_ef60_venus_step("hfi_on:done", ret);
 	if (ret)
 		goto err_suspend;
 
@@ -1142,6 +1152,7 @@ static irqreturn_t venus_isr(struct venus_core *core)
 	cpu_cs_base = hdev->core->cpu_cs_base;
 	wrapper_base = hdev->core->wrapper_base;
 
+	trace_ef60_venus_step("isr", hdev->power_enabled);
 	status = readl(wrapper_base + WRAPPER_INTR_STATUS);
 
 	if (IS_AR50_LITE(core)) {
