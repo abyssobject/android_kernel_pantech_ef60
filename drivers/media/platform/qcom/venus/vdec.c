@@ -1140,21 +1140,16 @@ static int vdec_start_capture(struct venus_inst *inst)
 	 * nothing) and rejects CONTINUE_DATA_TRANSFER in this state: the
 	 * firmware leaves the "insufficient resources" wait by itself as soon
 	 * as the new scratch buffers are set, and goes on with the input it
-	 * holds. If no output buffer has arrived by then it stops with
-	 * "Err_Fatal vbuffer.c:1155" - about 3 ms after the scratch buffers on
-	 * the MSM8974 firmware, which this thread misses when the scheduler
-	 * runs something else in between (3 of 20 decodes with four busy CPUs;
-	 * 10 of 10 with a 10 ms gap).
+	 * holds. If it has no output buffer by then it stops with
+	 * "Err_Fatal vbuffer.c:1155". How long it waits depends on the input
+	 * it holds: about 3 ms on the MSM8974 firmware with one input buffer,
+	 * and a client that has queued sixteen fails although the capture
+	 * buffers follow the scratch buffers as fast as in a good start.
 	 *
-	 * The order of the commands stays the one the firmware has always got
-	 * (handing the capture buffers over before the scratch buffers made a
-	 * CPU0 hang in the resolution change 640x320 -> 1280x720 on 12-07,
-	 * twice). Only the time between them is guaranteed: the thread runs
-	 * as a real-time task from the scratch buffers until the capture
-	 * buffers are queued.
+	 * So there must be no time between the two at all: hand the capture
+	 * buffers over first. The firmware keeps them until it resumes.
 	 */
-	bool boosted = false;
-	int nice = 0;
+	bool cap_first = IS_V1(inst->core);
 	int ret;
 
 	if (!inst->streamon_out)
@@ -1183,10 +1178,10 @@ reconfigure:
 	if (ret)
 		return ret;
 
-	if (IS_V1(inst->core) && current->policy == SCHED_NORMAL) {
-		nice = task_nice(current);
-		sched_set_fifo(current);
-		boosted = true;
+	if (cap_first) {
+		ret = venus_helper_process_initial_cap_bufs(inst);
+		if (ret)
+			goto err;
 	}
 
 	ret = venus_helper_intbufs_realloc(inst);
@@ -1209,12 +1204,11 @@ reconfigure:
 	if (ret)
 		goto free_dpb_bufs;
 
-	ret = venus_helper_process_initial_cap_bufs(inst);
-	if (ret)
-		goto free_dpb_bufs;
-
-	if (boosted)
-		sched_set_normal(current, nice);
+	if (!cap_first) {
+		ret = venus_helper_process_initial_cap_bufs(inst);
+		if (ret)
+			goto free_dpb_bufs;
+	}
 
 	inst->codec_state = VENUS_DEC_STATE_DECODING;
 
@@ -1231,8 +1225,6 @@ reconfigure:
 free_dpb_bufs:
 	venus_helper_free_dpb_bufs(inst);
 err:
-	if (boosted)
-		sched_set_normal(current, nice);
 	return ret;
 }
 
