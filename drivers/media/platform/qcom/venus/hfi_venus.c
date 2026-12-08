@@ -669,10 +669,11 @@ static int venus_power_off(struct venus_hfi_device *hdev)
 	 * workqueue) after the core, so a session that starts right after the
 	 * core suspended resumes it with the domain still on: no reset, the
 	 * halt request still set, and TZ restarts the firmware behind a halted
-	 * bus port. That is the window (2.0 .. 2.3 s after the last use, where
-	 * vdec_queue_setup()'s pm_runtime_put_sync() suspends in place and
-	 * STREAMON resumes within a millisecond) in which the saved CPU stalls
-	 * of 12-07 and 12-08 began.
+	 * bus port. Measured with this change in place: of 12 sessions started
+	 * 2.0 .. 2.25 s after the last use of the decoder, right behind its
+	 * autosuspend timer, 6 resumed the core without the domain having been
+	 * off ("rpm_resume:power_on 0"). The saved CPU stalls of 12-07 and
+	 * 12-08 began at a resume that close to the suspend.
 	 *
 	 * The vendor driver never halts the port for a power collapse
 	 * (venus_hfi_power_off(): TZ suspend, clocks, GDSC); it does so only
