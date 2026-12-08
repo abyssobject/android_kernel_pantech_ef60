@@ -49,9 +49,139 @@ struct pn547 {
 	spinlock_t irq_lock;
 	bool irq_enabled;
 	bool powered;
+	/*
+	 * RF polling state, followed from the NCI frames (see pn547_track_tx).
+	 * While it is set the controller needs its reference clock at any
+	 * moment, and the system must not suspend.
+	 */
+	struct mutex poll_lock;
+	struct wakeup_source *poll_ws;
+	bool polling;
+	bool deact_idle_sent;
+	bool rx_hdr_valid;
+	u8 rx_hdr[2];
 	u8 buf[PN547_MAX_BUF];
 	u8 wbuf[PN547_MAX_BUF];
 };
+
+/*
+ * The reference clock is XO buffer RF_CLK3 of the PM8941 under pin control:
+ * the PMIC runs it while the controller asserts CLK_REQ. That works as long
+ * as the SoC is up. In suspend the RPM takes the SoC to vdd_min and the XO
+ * stops, whatever CLK_REQ says. A controller that is polling for tags then
+ * loses the clock under its PLL and resets itself (CORE_RESET_NTF
+ * 60 00 06 a0 00 c7 d4 00 00, 0.1 .. 0.35 s after the suspend; measured with
+ * tools/nfctest/pn547poll, also with NXP_SYS_CLOCK_TO_CFG at its maximum and
+ * with the controller's standby off), and the NXP HAL aborts on that.
+ *
+ * The vendor kernel has the same clock and no protection: its NFC stack never
+ * polls with the screen off, so a polling controller never met a suspend.
+ * Here the driver itself keeps the system awake for as long as the controller
+ * polls. It knows from the NCI commands of the HAL: RF_DISCOVER_CMD with at
+ * least one poll mode starts it; RF_DEACTIVATE to idle, CORE_RESET, a reset
+ * notification, a power change or the last close end it. Listening (card
+ * emulation) does not count: the controller then wakes the AP by its IRQ.
+ */
+static void pn547_set_polling(struct pn547 *pn, bool on)
+{
+	lockdep_assert_held(&pn->poll_lock);
+
+	if (pn->polling == on)
+		return;
+	pn->polling = on;
+	if (on)
+		__pm_stay_awake(pn->poll_ws);
+	else
+		__pm_relax(pn->poll_ws);
+	dev_dbg(&pn->client->dev, "rf polling %s\n", on ? "on" : "off");
+}
+
+static void pn547_polling_off(struct pn547 *pn)
+{
+	mutex_lock(&pn->poll_lock);
+	pn->deact_idle_sent = false;
+	pn->rx_hdr_valid = false;
+	pn547_set_polling(pn, false);
+	mutex_unlock(&pn->poll_lock);
+}
+
+/* A command frame was sent to the controller. */
+static void pn547_track_tx(struct pn547 *pn, const u8 *b, size_t n)
+{
+	bool poll = false;
+	unsigned int i, cnt;
+
+	if (n < 3 || (b[0] & 0xe0) != 0x20)	/* MT = command */
+		return;
+
+	mutex_lock(&pn->poll_lock);
+	pn->deact_idle_sent = false;
+	if ((b[0] & 0x0f) == 0x01 && (b[1] & 0x3f) == 0x03) {
+		/* RF_DISCOVER_CMD: count, then (mode, frequency) pairs */
+		cnt = n > 3 ? b[3] : 0;
+		for (i = 0; i < cnt && 4 + 2 * i < n; i++)
+			if (!(b[4 + 2 * i] & 0x80))
+				poll = true;
+		if (poll)
+			pn547_set_polling(pn, true);
+	} else if ((b[0] & 0x0f) == 0x01 && (b[1] & 0x3f) == 0x06) {
+		/* RF_DEACTIVATE_CMD: polling ends with the response to "idle" */
+		pn->deact_idle_sent = n > 3 && b[3] == 0x00;
+	}
+	mutex_unlock(&pn->poll_lock);
+}
+
+/*
+ * Bytes were read from the controller. The HAL reads the 3 byte header and
+ * the payload with two calls; one call for a whole frame works as well.
+ */
+static void pn547_track_rx(struct pn547 *pn, const u8 *b, int n)
+{
+	u8 h0, h1, status;
+
+	mutex_lock(&pn->poll_lock);
+	if (pn->rx_hdr_valid) {
+		pn->rx_hdr_valid = false;
+		if (n < 1)
+			goto out;
+		h0 = pn->rx_hdr[0];
+		h1 = pn->rx_hdr[1];
+		status = b[0];
+	} else {
+		if (n < 3)
+			goto out;
+		h0 = b[0];
+		h1 = b[1] & 0x3f;
+		/* CORE_RESET_NTF: the controller has reset itself */
+		if (h0 == 0x60 && h1 == 0x00)
+			pn547_set_polling(pn, false);
+		if (n == 3) {
+			if (b[2]) {
+				pn->rx_hdr[0] = h0;
+				pn->rx_hdr[1] = h1;
+				pn->rx_hdr_valid = true;
+			}
+			goto out;
+		}
+		status = b[3];
+	}
+
+	if (h0 == 0x40 && h1 == 0x00) {
+		/* CORE_RESET_RSP */
+		pn547_set_polling(pn, false);
+	} else if (h0 == 0x41 && h1 == 0x03) {
+		/* RF_DISCOVER_RSP: not started when it failed */
+		if (status)
+			pn547_set_polling(pn, false);
+	} else if (h0 == 0x41 && h1 == 0x06) {
+		/* RF_DEACTIVATE_RSP */
+		if (!status && pn->deact_idle_sent)
+			pn547_set_polling(pn, false);
+		pn->deact_idle_sent = false;
+	}
+out:
+	mutex_unlock(&pn->poll_lock);
+}
 
 static void pn547_disable_irq(struct pn547 *pn)
 {
@@ -127,6 +257,7 @@ static ssize_t pn547_read(struct file *filp, char __user *ubuf,
 		ret = -EIO;
 		goto out;
 	}
+	pn547_track_rx(pn, pn->buf, ret);
 	if (copy_to_user(ubuf, pn->buf, ret))
 		ret = -EFAULT;
 out:
@@ -157,6 +288,8 @@ static ssize_t pn547_write(struct file *filp, const char __user *ubuf,
 	if (ret != count) {
 		dev_dbg(&pn->client->dev, "i2c write returned %d\n", ret);
 		ret = -EIO;
+	} else {
+		pn547_track_tx(pn, pn->wbuf, count);
 	}
 out:
 	mutex_unlock(&pn->write_lock);
@@ -181,6 +314,9 @@ static __poll_t pn547_poll(struct file *filp, poll_table *wait)
 
 static void pn547_set_power(struct pn547 *pn, unsigned long mode)
 {
+	/* every power change resets the controller: it is not polling after it */
+	pn547_polling_off(pn);
+
 	switch (mode) {
 	case 2:
 		/* Download mode: DWL_REQ high, then a VEN reset pulse. */
@@ -230,15 +366,33 @@ static int pn547_open(struct inode *inode, struct file *filp)
 	return 0;
 }
 
+/*
+ * The HAL is gone (closed, or it died): nobody is left to end the polling by
+ * a command, and nobody would handle a reset notification either.
+ */
+static int pn547_release(struct inode *inode, struct file *filp)
+{
+	struct pn547 *pn = filp->private_data;
+
+	pn547_polling_off(pn);
+	return 0;
+}
+
 static const struct file_operations pn547_fops = {
 	.owner		= THIS_MODULE,
 	.read		= pn547_read,
 	.write		= pn547_write,
 	.poll		= pn547_poll,
 	.open		= pn547_open,
+	.release	= pn547_release,
 	.unlocked_ioctl	= pn547_ioctl,
 	.compat_ioctl	= compat_ptr_ioctl,
 };
+
+static void pn547_unregister_ws(void *data)
+{
+	wakeup_source_unregister(data);
+}
 
 static int pn547_probe(struct i2c_client *client)
 {
@@ -281,7 +435,15 @@ static int pn547_probe(struct i2c_client *client)
 	init_waitqueue_head(&pn->read_wq);
 	mutex_init(&pn->read_lock);
 	mutex_init(&pn->write_lock);
+	mutex_init(&pn->poll_lock);
 	spin_lock_init(&pn->irq_lock);
+
+	pn->poll_ws = wakeup_source_register(dev, "pn547-poll");
+	if (!pn->poll_ws)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(dev, pn547_unregister_ws, pn->poll_ws);
+	if (ret)
+		return ret;
 
 	ret = devm_request_irq(dev, client->irq, pn547_irq,
 			       IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN,
