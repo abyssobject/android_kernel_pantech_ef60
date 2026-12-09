@@ -355,12 +355,18 @@
 			/* stock max17058_battery_pantech.c: soc = raw / 512 */
 			maxim,double-soc;
 			/*
-			 * Battery removal threshold: the value the register holds
-			 * on this phone (0x8c = 70 x 40 mV, read 12-09), NOT a
-			 * new one. The property makes the driver put it back and
-			 * log it when the gauge has reset itself (its default is
-			 * 3.0 V). Whether the 71 % -> 0 % jump of 12-09 was such
-			 * a reset is not established; the log is there to tell.
+			 * The stock boot loader writes RCOMP 0x51 on every boot
+			 * (aboot: CONFIG <- 51 1e) and the stock kernel leaves it
+			 * (OEM_BATTERY_STD_RCOMP 0x51). Without this property the
+			 * driver put the chip default 0x97 over it at probe.
+			 */
+			maxim,rcomp = /bits/ 8 <0x51>;
+			/*
+			 * Battery removal threshold: what the boot loader writes
+			 * (0x8c = 70 x 40 mV), NOT a new value. The property makes
+			 * the driver clear the reset indicator, and log and
+			 * reconfigure a gauge that has reset itself. Whether the
+			 * 71 % -> 0 % jump of 12-09 was such a reset is open.
 			 */
 			pantech,vreset-millivolt = <2800>;
 			/* charging status comes from the charger (smb347-usb) */

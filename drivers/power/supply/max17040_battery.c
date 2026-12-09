@@ -172,6 +172,8 @@ struct max17040_chip {
 	 * max17040_configure().
 	 */
 	u32 vreset_mv;
+	/* the work has read the level at least once */
+	bool soc_sampled;
 };
 
 static int max17040_reset(struct max17040_chip *chip)
@@ -299,18 +301,24 @@ static int max17040_get_of_data(struct max17040_chip *chip)
  * the data sheet calls the gauge unconfigured (defaults: VRESET 3.0 V, RCOMP
  * 0x97): the host is to reload the configuration and clear RI.
  *
- * Nothing did that here, so a reset of the gauge could not be told from
- * anything else. ef60, 2026-12-09: the phone taken off the charger at 74 %,
- * music started, the level went from 71 % to 0 % within seventeen seconds
- * at a sampled 3.12 V (VCELL of this battery sags by 0.4 to 0.8 V under
- * load), and Android shut down for an empty battery after each of the next
- * nine boots. VRESET read 0x8c (2.8 V) and RI was set when looked at later,
- * but RI had never been cleared, so that says nothing. A gauge reset is the
- * hypothesis, NOT an established cause: no sample below 2.8 V exists.
+ * ef60: the stock boot loader (aboot, disassembled) sends the POR command
+ * on every boot, loads the battery model, puts the open circuit voltage it
+ * read before back, and writes RCOMP 0x51 and VRESET 0x8c (2.8 V). RI is
+ * therefore set after every boot and says nothing until it has been cleared
+ * once. Nothing cleared it, so a reset of the gauge while the phone runs
+ * could not be told from anything else.
  *
- * With "pantech,vreset-millivolt": that threshold is written at probe and
- * again whenever RI shows a reset (together with RCOMP and the alert level,
- * which the reset also lost), RI is cleared, and each reset is logged.
+ * 2026-12-09: off the charger at 74 %, music started, the level went from
+ * 71 % to 0 % within seventeen seconds at a sampled 3.12 V (the model's
+ * 0 % is 3.41 V; VCELL of this battery sags by 0.4 to 0.8 V under load).
+ * Open: did the gauge reset on a dip below 2.8 V (then RI is set and the
+ * boot loader's model is gone until the next boot), or did its algorithm
+ * take the level down on a terminal voltage below the model's empty
+ * voltage (then RI stays clear)? The log lines below are there to tell.
+ *
+ * With "pantech,vreset-millivolt": RI is cleared at probe. When it is set
+ * again, the reset is logged, the threshold, RCOMP and the alert level are
+ * written back and RI is cleared.
  */
 static int max17040_configure(struct max17040_chip *chip, bool probe)
 {
@@ -329,9 +337,9 @@ static int max17040_configure(struct max17040_chip *chip, bool probe)
 
 	if (status & MAX17040_STATUS_RI_MASK) {
 		if (probe)
-			dev_info(dev, "reset indicator set: the gauge has reset itself since it was last configured\n");
+			dev_info(dev, "reset indicator set at probe (the boot loader resets the gauge), cleared\n");
 		else
-			dev_warn(dev, "the gauge reset itself (VCELL fell below VRESET): %d%% before, %d%% and %d uV now\n",
+			dev_warn(dev, "GAUGE RESET while running: %d%% before, %d%% and %d uV now; the boot loader's model is lost until the next boot\n",
 				 chip->soc, max17040_get_soc(chip),
 				 max17040_get_vcell(chip));
 	}
@@ -395,6 +403,25 @@ static void max17040_work(struct work_struct *work)
 	/* store SOC to check changes */
 	last_soc = chip->soc;
 	max17040_check_changes(chip);
+
+	/*
+	 * A level that moves by 5 % or more between two samples: log what the
+	 * gauge holds (see max17040_configure()). Reads only.
+	 */
+	if (chip->vreset_mv && chip->soc_sampled &&
+	    abs(last_soc - chip->soc) >= 5) {
+		u32 status = 0, vreset = 0, config = 0;
+
+		regmap_read(chip->regmap, MAX17040_STATUS, &status);
+		regmap_read(chip->regmap, MAX17040_VRESET, &vreset);
+		regmap_read(chip->regmap, MAX17040_CONFIG, &config);
+		dev_warn(&chip->client->dev,
+			 "level jump %d%% -> %d%% at %d uV: STATUS %04x VRESET %04x CONFIG %04x\n",
+			 last_soc, chip->soc, max17040_get_vcell(chip),
+			 status, vreset, config);
+	}
+
+	chip->soc_sampled = true;
 
 	/* check changes and send uevent */
 	if (last_soc != chip->soc)
