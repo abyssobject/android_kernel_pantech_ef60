@@ -1404,6 +1404,14 @@ msm_gem_new(struct drm_device *dev, size_t size, uint32_t flags,
 	 * expected if you're going to pin these pages.
 	 */
 	mapping_set_gfp_mask(obj->filp->f_mapping, GFP_HIGHUSER);
+	/*
+	 * ef60: the gfp mask keeps new pages out of the CMA area, but an evicted
+	 * (unpinned, not yet swapped out) object's pages are ordinary LRU pages
+	 * and compaction migrated them into CMA pageblocks; pinned again there,
+	 * they made every 4 MB window of the area busy and the camera's buffers
+	 * could not be allocated ("dma alloc of size 4108288 failed", -EBUSY).
+	 */
+	mapping_set_owner_pins(obj->filp->f_mapping);
 
 	ret = msm_gem_init_bookkeeping(obj);
 	if (ret)

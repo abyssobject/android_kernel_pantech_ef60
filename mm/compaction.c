@@ -1113,6 +1113,25 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
 		if (!folio_test_lru(folio))
 			goto isolate_fail_put;
 
+		/*
+		 * ef60: folios their owner pins (GEM) stay where they were
+		 * allocated. Only compaction is stopped (cc->alloc_contig is
+		 * CMA / alloc_contig_range(), which moves folios out of its
+		 * range and never into a CMA pageblock). The inode, and with it
+		 * the mapping, is freed after an RCU grace period.
+		 */
+		if (mapping && !cc->alloc_contig) {
+			struct address_space *m;
+			bool pins;
+
+			rcu_read_lock();
+			m = folio_mapping(folio);
+			pins = m && mapping_owner_pins(m);
+			rcu_read_unlock();
+			if (pins)
+				goto isolate_fail_put;
+		}
+
 		is_unevictable = folio_test_unevictable(folio);
 
 		/* Compaction might skip unevictable pages but CMA takes them */

@@ -210,6 +210,9 @@ enum mapping_flags {
 	AS_WRITEBACK_MAY_DEADLOCK_ON_RECLAIM = 9,
 	AS_KERNEL_FILE = 10,	/* mapping for a fake kernel file that shouldn't
 				   account usage to user cgroups */
+	AS_OWNER_PINS = 11,	/* ef60: the owner pins the folios for long
+				   periods (GEM): compaction must not move
+				   them, its targets include CMA pageblocks */
 	/* Bits 16-25 are used for FOLIO_ORDER */
 	AS_FOLIO_ORDER_BITS = 5,
 	AS_FOLIO_ORDER_MIN = 16,
@@ -333,6 +336,23 @@ static inline void mapping_set_inaccessible(struct address_space *mapping)
 static inline bool mapping_inaccessible(const struct address_space *mapping)
 {
 	return test_bit(AS_INACCESSIBLE, &mapping->flags);
+}
+
+/*
+ * ef60: folios of this mapping are pinned by their owner (not through GUP) for as long as
+ * it uses them and are ordinary LRU folios in between. Their pages are allocated without
+ * __GFP_MOVABLE so that they stay out of the CMA area, but compaction would migrate an
+ * unpinned one into a CMA pageblock (those are valid migration targets), where the owner
+ * pins it again: after that no contiguous allocation can use that part of the area.
+ */
+static inline void mapping_set_owner_pins(struct address_space *mapping)
+{
+	set_bit(AS_OWNER_PINS, &mapping->flags);
+}
+
+static inline bool mapping_owner_pins(const struct address_space *mapping)
+{
+	return test_bit(AS_OWNER_PINS, &mapping->flags);
 }
 
 static inline void mapping_set_writeback_may_deadlock_on_reclaim(struct address_space *mapping)
