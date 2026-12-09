@@ -141,6 +141,8 @@
 			linux,code = <KEY_HOME>;
 			debounce-interval = <15>;
 			wakeup-source;
+			/* the hardware keys switch: gpio-keys/disabled_keys */
+			linux,can-disable;
 		};
 	};
 

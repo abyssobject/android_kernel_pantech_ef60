@@ -1012,7 +1012,12 @@ gpio_keys_enable_wakeup(struct gpio_keys_drvdata *ddata)
 
 	for (i = 0; i < ddata->pdata->nbuttons; i++) {
 		bdata = &ddata->data[i];
-		if (bdata->button->wakeup) {
+		/*
+		 * A key disabled through disabled_keys does not wake the
+		 * system either: its press would only resume it, no event
+		 * is reported.
+		 */
+		if (bdata->button->wakeup && !bdata->disabled) {
 			error = gpio_keys_button_enable_wakeup(bdata);
 			if (error)
 				goto err_out;
@@ -1025,7 +1030,7 @@ gpio_keys_enable_wakeup(struct gpio_keys_drvdata *ddata)
 err_out:
 	while (i--) {
 		bdata = &ddata->data[i];
-		if (bdata->button->wakeup)
+		if (irqd_is_wakeup_set(irq_get_irq_data(bdata->irq)))
 			gpio_keys_button_disable_wakeup(bdata);
 		bdata->suspended = false;
 	}

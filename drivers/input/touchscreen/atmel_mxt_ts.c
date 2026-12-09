@@ -399,6 +399,9 @@ struct mxt_data {
 	u16 T15_address;
 	u8 t15_ctrl;
 
+	/* The touch keys switch (keys_enabled): key messages are dropped */
+	bool keys_off;
+
 	/* Double tap detection; written by the interrupt thread only */
 	bool gate;
 	struct {
@@ -956,6 +959,10 @@ static void mxt_proc_t15_messages(struct mxt_data *data, u8 *message)
 	struct input_dev *input_dev = data->input_dev;
 	unsigned long keystates = get_unaligned_le32(&message[2]);
 	int key;
+
+	/* the touch keys are switched off (keys_enabled): nothing is reported */
+	if (READ_ONCE(data->keys_off))
+		return;
 
 	for (key = 0; key < data->t15_num_keys; key++)
 		input_report_key(input_dev, data->t15_keymap[key],
@@ -3276,8 +3283,54 @@ static ssize_t wake_gesture_store(struct device *dev,
 
 static DEVICE_ATTR_RW(wake_gesture);
 
+/*
+ * The touch keys (T15 / T97 key array) switch, for a hardware keys setting of
+ * userspace. Off: the key messages of the controller are dropped and keys
+ * that are down are released. The controller's configuration is not touched,
+ * so the power modes (which save and restore the T15 control byte) stay as
+ * they are.
+ */
+static ssize_t keys_enabled_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct mxt_data *data = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", !READ_ONCE(data->keys_off));
+}
+
+static ssize_t keys_enabled_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct mxt_data *data = dev_get_drvdata(dev);
+	struct input_dev *input_dev;
+	bool enable;
+	int error;
+	int i;
+
+	error = kstrtobool(buf, &enable);
+	if (error)
+		return error;
+
+	guard(mutex)(&data->power_lock);
+
+	WRITE_ONCE(data->keys_off, !enable);
+
+	input_dev = data->input_dev;
+	if (!enable && input_dev && data->t15_num_keys) {
+		for (i = 0; i < data->t15_num_keys; i++)
+			input_report_key(input_dev, data->t15_keymap[i], 0);
+		input_sync(input_dev);
+	}
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(keys_enabled);
+
 static struct attribute *mxt_attrs[] = {
 	&dev_attr_wake_gesture.attr,
+	&dev_attr_keys_enabled.attr,
 	&dev_attr_fw_version.attr,
 	&dev_attr_hw_version.attr,
 	&dev_attr_object.attr,
