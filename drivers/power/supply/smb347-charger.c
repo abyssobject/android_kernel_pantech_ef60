@@ -647,7 +647,7 @@ static ssize_t ef60_charge_mode_store(struct device *dev,
 				      const char *buf, size_t count)
 {
 	struct smb347_charger *smb = dev_get_drvdata(dev);
-	int mode, ret;
+	int mode, old, ret;
 
 	mode = sysfs_match_string(smb347_ef60_modes, buf);
 	if (mode < 0)
@@ -659,15 +659,55 @@ static ssize_t ef60_charge_mode_store(struct device *dev,
 		return -ENODEV;
 
 	mutex_lock(&smb->ef60_lock);
+	old = smb->ef60_mode;
 	ret = smb347_ef60_apply_mode(smb, mode);
 	mutex_unlock(&smb->ef60_lock);
 	if (ret)
 		return ret;
 	dev_info(smb->dev, "charge mode %s\n", smb347_ef60_modes[mode]);
+	/* the input current limit (current_max) follows the state */
+	if (old != mode && smb->usb)
+		power_supply_changed(smb->usb);
 
 	return count;
 }
 static DEVICE_ATTR_RW(ef60_charge_mode);
+
+/*
+ * The input current limit of the present state, in uA (current_max of the
+ * USB supply): what the chip may draw from the source. Userspace derives the
+ * charging power from it (Android: slow / normal / fast charging); without
+ * the attribute it saw 0.
+ *
+ * The USB states are the chip's USB100 / USB500 modes (CMD_B); the wall
+ * charger states run in the high-current mode with the USBIN limit of the
+ * configuration register.
+ */
+static int smb347_ef60_input_current(struct smb347_charger *smb)
+{
+	unsigned int v;
+	int ret;
+
+	if (!smb->ef60_saved)
+		return -ENODATA;
+	if (!smb347_is_ps_online(smb))
+		return 0;
+
+	switch (READ_ONCE(smb->ef60_mode)) {
+	case EF60_USB100:
+	case EF60_OFF:
+		return 100000;
+	case EF60_USB500:
+	case EF60_PAUSE:
+		return 500000;
+	default:
+		ret = regmap_read(smb->regmap, CFG_CURRENT_LIMIT, &v);
+		if (ret)
+			return ret;
+		return hw_to_current(icl_tbl[smb->id], ARRAY_SIZE(icl_tbl[smb->id]),
+				     v & CFG_CURRENT_LIMIT_USB_MASK);
+	}
+}
 
 /*
  * Charging limit.
@@ -1769,6 +1809,13 @@ static int smb347_get_property_locked(struct power_supply *psy,
 		val->intval = READ_ONCE(smb->limit_end);
 		break;
 
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		ret = smb347_ef60_input_current(smb);
+		if (ret < 0)
+			return ret;
+		val->intval = ret;
+		break;
+
 	default:
 		return -EINVAL;
 	}
@@ -1825,6 +1872,7 @@ static enum power_supply_property smb347_properties[] = {
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+	POWER_SUPPLY_PROP_CURRENT_MAX,
 };
 
 static bool smb347_volatile_reg(struct device *dev, unsigned int reg)
