@@ -299,13 +299,14 @@ static int max17040_get_of_data(struct max17040_chip *chip)
  * the data sheet calls the gauge unconfigured (defaults: VRESET 3.0 V, RCOMP
  * 0x97): the host is to reload the configuration and clear RI.
  *
- * Nothing did that here. ef60, 2026-12-09: an aged battery (VCELL sags by
- * 0.4 to 0.8 V under load), the phone taken off the charger at 74 %, music
- * started: the level went from 71 % to 0 % within seventeen seconds at a
- * sampled 3.12 V, VRESET then being 2.8 V (not the default, so written by
- * the boot loader) and RI set. Android shut down for an empty battery after
- * each of the next nine boots. That the dip went below 2.8 V was not
- * measured; a jump of that size has no other cause in this chip.
+ * Nothing did that here, so a reset of the gauge could not be told from
+ * anything else. ef60, 2026-12-09: the phone taken off the charger at 74 %,
+ * music started, the level went from 71 % to 0 % within seventeen seconds
+ * at a sampled 3.12 V (VCELL of this battery sags by 0.4 to 0.8 V under
+ * load), and Android shut down for an empty battery after each of the next
+ * nine boots. VRESET read 0x8c (2.8 V) and RI was set when looked at later,
+ * but RI had never been cleared, so that says nothing. A gauge reset is the
+ * hypothesis, NOT an established cause: no sample below 2.8 V exists.
  *
  * With "pantech,vreset-millivolt": that threshold is written at probe and
  * again whenever RI shows a reset (together with RCOMP and the alert level,
