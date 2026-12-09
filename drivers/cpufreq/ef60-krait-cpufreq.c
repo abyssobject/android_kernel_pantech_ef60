@@ -110,15 +110,21 @@
 /*
  * Backstop only. The CPUs are cooling devices of the thermal framework
  * (CPUFREQ_IS_COOLING_DEV): the cpuN-thermal zones of the board DT throttle
- * step by step from 80 C and let go as soon as the temperature is back under
- * the trip. This poll is what the stock msm-thermal did, with its numbers
- * (limit 90 C, hysteresis 10, two steps per second), for the case that the
- * framework does not hold the temperature, and for a sensor that cannot be
- * read. It used to be the only control, at 80 C: measured 2026-12-10, four
- * busy threads stayed capped at 1728 MHz with the CPUs at 71-73 C, because
- * the cap only came back at 70 C.
+ * step by step from their passive trip and let go as soon as the temperature
+ * is back under the trip. This poll is what the stock msm-thermal did, with
+ * its numbers (limit 90 C, hysteresis 10, two steps per second), for the case
+ * that the framework does not hold the temperature (measured with an emulated
+ * temperature: step_wise adds no step while the temperature does not rise),
+ * and for a sensor that cannot be read. It used to be the only control, at
+ * 80 C: measured 2026-12-10, four busy threads stayed capped at 1728 MHz with
+ * the CPUs at 71-73 C, because the cap only came back at 70 C.
+ *
+ * A CPU whose policy has no cooling device (the registration failed) is not
+ * throttled by the framework at all: then this poll keeps the 80 C it had as
+ * the only control.
  */
 #define THERM_LIMIT_MC		90000
+#define THERM_LIMIT_NOCDEV_MC	80000
 #define THERM_HYST_MC		10000
 #define THERM_STEP		2
 #define THERM_POLL_MS		1000
@@ -193,6 +199,7 @@ static bool therm_req_on[NR_KRAIT];
 static struct thermal_zone_device *therm_tz[NR_KRAIT];
 static int therm_cap;			/* index into freq_tbl */
 static int therm_last_mc;
+static int therm_limit_mc;
 
 static unsigned int ef60_uv_for(unsigned int khz)
 {
@@ -547,22 +554,41 @@ static struct cpufreq_driver ef60_cpufreq_driver = {
 static void ef60_therm_poll(struct work_struct *work);
 static DECLARE_DELAYED_WORK(ef60_therm_work, ef60_therm_poll);
 
+/* 90 C behind the thermal framework, 80 C when a running CPU is not a cooling device */
+static int ef60_therm_limit(void)
+{
+	int i, limit = THERM_LIMIT_MC;
+
+	for (i = 0; i < NR_KRAIT; i++) {
+		struct cpufreq_policy *policy = cpufreq_cpu_get(i);
+
+		if (!policy)
+			continue;
+		if (!policy_is_inactive(policy) && !policy->cdev)
+			limit = THERM_LIMIT_NOCDEV_MC;
+		cpufreq_cpu_put(policy);
+	}
+	return limit;
+}
+
 static void ef60_therm_poll(struct work_struct *work)
 {
 	int i, t, hot = INT_MIN, cap = therm_cap;
+	const int limit = ef60_therm_limit();
 
 	for (i = 0; i < NR_KRAIT; i++)
 		if (therm_tz[i] && !thermal_zone_get_temp(therm_tz[i], &t))
 			hot = max(hot, t);
 	therm_last_mc = hot;
+	therm_limit_mc = limit;
 	if (hot == INT_MIN) {
 		/* no reading: fall back to what the boot voltage covers */
 		for (cap = tbl_top; cap > 0; cap--)
 			if (ef60_uv_for(freq_tbl[cap].frequency) <= boot_uv)
 				break;
-	} else if (hot >= THERM_LIMIT_MC) {
+	} else if (hot >= limit) {
 		cap = max(cap - THERM_STEP, 0);
-	} else if (hot <= THERM_LIMIT_MC - THERM_HYST_MC) {
+	} else if (hot <= limit - THERM_HYST_MC) {
 		cap = min(cap + THERM_STEP, tbl_top);
 	}
 	if (cap != therm_cap) {
@@ -608,8 +634,8 @@ static void ef60_show_state(struct seq_file *s)
 				   readl_relaxed(saw + SAW_CFG), readl_relaxed(saw + SAW_PMIC_STS),
 				   readl_relaxed(saw + SAW_VCTL), readl_relaxed(saw + SAW_PMIC_DATA_0),
 				   readl_relaxed(saw + SAW_PMIC_DATA_1));
-		seq_printf(s, "thermal %d mC cap %u kHz\n", therm_last_mc,
-			   freq_tbl[therm_cap].frequency);
+		seq_printf(s, "thermal %d mC cap %u kHz limit %d mC\n", therm_last_mc,
+			   freq_tbl[therm_cap].frequency, therm_limit_mc);
 	} else {
 		pr_info("l2 mux %08x\n", krait_get_l2_indirect_reg(L2_MUX_REG));
 	}
