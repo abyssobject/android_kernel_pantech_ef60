@@ -106,10 +106,22 @@
  * the same corner vote here. So the earlier "200 MHz until GX voltage
  * scaling exists" cap had no counterpart on the vendor side; it left the
  * notification shade GPU bound (14-22 ms of GPU time per frame at 200 MHz).
- * The 389 and 450 MHz levels of the vendor table are not in the mainline
- * SoC table and are left out.
+ *
+ * 389 and 450 MHz (stock levels 1 and 0) are added below for the same
+ * reason: with 320 MHz as the top level a map app was GPU bound (devfreq at
+ * 320 MHz in every sample of a 20 s pan, 65 ms median frame time with the
+ * CPUs 45 % idle), and the vendor kernel runs these levels on the same
+ * constant corner 3 vote and the same RPM clock request.
  */
 &gpu_opp_table {
+	opp-450000000 {
+		opp-hz = /bits/ 64 <450000000>;
+	};
+
+	opp-389000000 {
+		opp-hz = /bits/ 64 <389000000>;
+	};
+
 	/*
 	 * With the 27 MHz floor, devfreq kept the GPU there under UI load:
 	 * SystemUI frames took 450 ms (median) to 2.9 s, single jobs crossed
