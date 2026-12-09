@@ -25,6 +25,7 @@
 #define MAX17040_MODE	0x06
 #define MAX17040_VER	0x08
 #define MAX17040_CONFIG	0x0C
+#define MAX17040_VRESET	0x18
 #define MAX17040_STATUS	0x1A
 #define MAX17040_CMD	0xFE
 
@@ -38,7 +39,12 @@
 #define MAX17040_ATHD_DEFAULT_POWER_UP	4
 #define MAX17040_STATUS_HD_MASK		0x1000
 #define MAX17040_STATUS_SC_MASK		0x2000
+#define MAX17040_STATUS_RI_MASK		0x0100
 #define MAX17040_CFG_RCOMP_MASK		0xff00
+/* VRESET[6:0] in the upper seven bits of the high byte, 40 mV per step */
+#define MAX17040_VRESET_MASK		0xfe00
+#define MAX17040_VRESET_SHIFT		9
+#define MAX17040_VRESET_STEP_MV		40
 
 enum chip_id {
 	ID_MAX17040,
@@ -160,6 +166,12 @@ struct max17040_chip {
 	bool quirk_double_soc;
 	/* higher 8 bits for 17043+, 16 bits for 17040,41 */
 	u16 rcomp;
+	/*
+	 * "pantech,vreset-millivolt": battery removal threshold (0 = the
+	 * register and the reset indicator are left alone). See
+	 * max17040_configure().
+	 */
+	u32 vreset_mv;
 };
 
 static int max17040_reset(struct max17040_chip *chip)
@@ -269,7 +281,82 @@ static int max17040_get_of_data(struct max17040_chip *chip)
 		return -EINVAL;
 	}
 
+	/* 7 bits of 40 mV: 0 to 5080 mV */
+	device_property_read_u32(dev, "pantech,vreset-millivolt",
+				 &chip->vreset_mv);
+	if (chip->vreset_mv > 127 * MAX17040_VRESET_STEP_MV) {
+		dev_err(dev, "pantech,vreset-millivolt out of bounds\n");
+		return -EINVAL;
+	}
+
 	return 0;
+}
+
+/*
+ * MAX17048/49/58/59: when VCELL falls below VRESET and comes back, the gauge
+ * takes that for a battery swap, resets itself and starts again with "open
+ * circuit voltage = the voltage of this moment". STATUS.RI is set then and
+ * the data sheet calls the gauge unconfigured (defaults: VRESET 3.0 V, RCOMP
+ * 0x97): the host is to reload the configuration and clear RI.
+ *
+ * Nothing did that here. ef60, 2026-12-09: an aged battery (VCELL sags by
+ * 0.4 to 0.8 V under load), the phone taken off the charger at 74 %, music
+ * started: the level went from 71 % to 0 % within seventeen seconds at a
+ * sampled 3.12 V, VRESET then being 2.8 V (not the default, so written by
+ * the boot loader) and RI set. Android shut down for an empty battery after
+ * each of the next nine boots. That the dip went below 2.8 V was not
+ * measured; a jump of that size has no other cause in this chip.
+ *
+ * With "pantech,vreset-millivolt": that threshold is written at probe and
+ * again whenever RI shows a reset (together with RCOMP and the alert level,
+ * which the reset also lost), RI is cleared, and each reset is logged.
+ */
+static int max17040_configure(struct max17040_chip *chip, bool probe)
+{
+	struct device *dev = &chip->client->dev;
+	u32 status, vreset;
+	int ret;
+
+	if (!chip->vreset_mv)
+		return 0;
+
+	ret = regmap_read(chip->regmap, MAX17040_STATUS, &status);
+	if (ret)
+		return ret;
+	if (!probe && !(status & MAX17040_STATUS_RI_MASK))
+		return 0;
+
+	if (status & MAX17040_STATUS_RI_MASK) {
+		if (probe)
+			dev_info(dev, "reset indicator set: the gauge has reset itself since it was last configured\n");
+		else
+			dev_warn(dev, "the gauge reset itself (VCELL fell below VRESET): %d%% before, %d%% and %d uV now\n",
+				 chip->soc, max17040_get_soc(chip),
+				 max17040_get_vcell(chip));
+	}
+
+	vreset = chip->vreset_mv / MAX17040_VRESET_STEP_MV;
+	ret = regmap_update_bits(chip->regmap, MAX17040_VRESET,
+				 MAX17040_VRESET_MASK,
+				 vreset << MAX17040_VRESET_SHIFT);
+	if (ret)
+		return ret;
+
+	if (!probe) {
+		/* probe has just written these two itself */
+		ret = max17040_set_rcomp(chip, chip->rcomp);
+		if (ret)
+			return ret;
+		if (chip->client->irq && chip->data.has_low_soc_alert) {
+			ret = max17040_set_low_soc_alert(chip,
+							 chip->low_soc_alert);
+			if (ret)
+				return ret;
+		}
+	}
+
+	return regmap_update_bits(chip->regmap, MAX17040_STATUS,
+				  MAX17040_STATUS_RI_MASK, 0);
 }
 
 static void max17040_check_changes(struct max17040_chip *chip)
@@ -300,6 +387,9 @@ static void max17040_work(struct work_struct *work)
 	int last_soc;
 
 	chip = container_of(work, struct max17040_chip, work.work);
+
+	/* a gauge that has reset itself is configured again first */
+	max17040_configure(chip, false);
 
 	/* store SOC to check changes */
 	last_soc = chip->soc;
@@ -571,6 +661,10 @@ static int max17040_probe(struct i2c_client *client)
 		max17040_reset(chip);
 
 	max17040_set_rcomp(chip, chip->rcomp);
+
+	ret = max17040_configure(chip, true);
+	if (ret)
+		dev_warn(&client->dev, "VRESET / reset indicator: err %d\n", ret);
 
 	/* check interrupt */
 	if (client->irq && chip->data.has_low_soc_alert) {

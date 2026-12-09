@@ -354,6 +354,15 @@
 			reg = <0x36>;
 			/* stock max17058_battery_pantech.c: soc = raw / 512 */
 			maxim,double-soc;
+			/*
+			 * Battery removal threshold. The boot loader leaves 2.8 V;
+			 * an aged battery dips below that under load and the gauge
+			 * then restarts its estimate from the loaded voltage (71 %
+			 * -> 0 % on 12-09). 2.5 V (62 x 40 mV = 2480) is what the
+			 * data sheet gives for a battery that stays in; a battery
+			 * that is taken out still goes to 0 V.
+			 */
+			pantech,vreset-millivolt = <2500>;
 			/* charging status comes from the charger (smb347-usb) */
 			power-supplies = <&smb347>;
 			/*
