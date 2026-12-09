@@ -85,7 +85,55 @@
 	 * the bootloader splash (vertical stripes, no ADB for > 88 s).
 	 */
 	power-domains = <&mmcc OXILICX_GDSC>;
+	/* devfreq cooling device (msm_gpu_devfreq), see the gpu zones below */
+	#cooling-cells = <2>;
 	status = "okay";
+};
+
+/*
+ * GPU thermal control: there was none (the zones only had the 90 C "hot"
+ * trip, which throttles nothing). Passive trip at 85 C on both GPU sensors,
+ * the set point the vendor thermal-engine uses for the GPU on this SoC
+ * family ([SS-GPU] set_point 85000 in the Samsung klte configuration; the
+ * Pantech one is not at hand). step_wise lowers the GPU frequency level by
+ * level above it and gives the levels back below it.
+ */
+/ {
+	thermal-zones {
+		gpu-top-thermal {
+			trips {
+				gpu1_passive: trip-passive {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&gpu1_passive>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		gpu-bottom-thermal {
+			trips {
+				gpu2_passive: trip-passive {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&gpu2_passive>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
 };
 
 /*

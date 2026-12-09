@@ -107,8 +107,18 @@
 #define PMIC_STEP_UV		5000
 #define SLEW_UV_PER_US		2395
 
-/* stock msm-thermal: limit 90 C, hysteresis 10, two steps per second. Kept lower here. */
-#define THERM_LIMIT_MC		80000
+/*
+ * Backstop only. The CPUs are cooling devices of the thermal framework
+ * (CPUFREQ_IS_COOLING_DEV): the cpuN-thermal zones of the board DT throttle
+ * step by step from 80 C and let go as soon as the temperature is back under
+ * the trip. This poll is what the stock msm-thermal did, with its numbers
+ * (limit 90 C, hysteresis 10, two steps per second), for the case that the
+ * framework does not hold the temperature, and for a sensor that cannot be
+ * read. It used to be the only control, at 80 C: measured 2026-12-10, four
+ * busy threads stayed capped at 1728 MHz with the CPUs at 71-73 C, because
+ * the cap only came back at 70 C.
+ */
+#define THERM_LIMIT_MC		90000
 #define THERM_HYST_MC		10000
 #define THERM_STEP		2
 #define THERM_POLL_MS		1000
@@ -525,7 +535,7 @@ static void ef60_cpu_exit(struct cpufreq_policy *policy)
 
 static struct cpufreq_driver ef60_cpufreq_driver = {
 	.name		= "ef60-krait",
-	.flags		= CPUFREQ_NEED_INITIAL_FREQ_CHECK,
+	.flags		= CPUFREQ_NEED_INITIAL_FREQ_CHECK | CPUFREQ_IS_COOLING_DEV,
 	.verify		= cpufreq_generic_frequency_table_verify,
 	.target_index	= ef60_target_index,
 	.get		= ef60_get,
