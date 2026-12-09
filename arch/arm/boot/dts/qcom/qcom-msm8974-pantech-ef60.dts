@@ -26,20 +26,23 @@
  * so the hottest sensor decides, as the stock msm-thermal did
  * (qcom,freq-control-mask = <0xf>).
  *
- * Passive trip 80 C: the temperature at which this kernel has limited the
- * CPUs since the voltage scaling went in (ef60-krait-cpufreq, which now
- * only keeps the stock 90 C poll as a backstop). The stock kernel started
- * at 90 C; msm8974.dtsi has 75 C here but no cooling map. Not raised.
+ * Passive trip 78 C. This kernel limited the CPUs at 80 C (ef60-krait-cpufreq
+ * poll, release at 70 C). Measured on the phone 2026-12-10, four busy threads
+ * for 150 s: with the trip at 80 C the zones sat at 78-81 C (32 samples at or
+ * above 80 C, the old poll had 3); with 78 C the peak is 79 C and no sample
+ * reaches 80 C, at 3 % more work than the old poll, which stayed capped at
+ * 1728 MHz with the CPUs at 71 C. The stock kernel started at 90 C;
+ * msm8974.dtsi has 75 C here but no cooling map.
  */
 &cpu0 { #cooling-cells = <2>; };
 &cpu1 { #cooling-cells = <2>; };
 &cpu2 { #cooling-cells = <2>; };
 &cpu3 { #cooling-cells = <2>; };
 
-&cpu_alert0 { temperature = <80000>; };
-&cpu_alert1 { temperature = <80000>; };
-&cpu_alert2 { temperature = <80000>; };
-&cpu_alert3 { temperature = <80000>; };
+&cpu_alert0 { temperature = <78000>; };
+&cpu_alert1 { temperature = <78000>; };
+&cpu_alert2 { temperature = <78000>; };
+&cpu_alert3 { temperature = <78000>; };
 
 / {
 	thermal-zones {
