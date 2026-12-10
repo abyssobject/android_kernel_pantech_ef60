@@ -439,13 +439,23 @@
 			 */
 			maxim,rcomp = /bits/ 8 <0x51>;
 			/*
-			 * Battery removal threshold: what the boot loader writes
-			 * (0x8c = 70 x 40 mV), NOT a new value. The property makes
-			 * the driver clear the reset indicator, and log and
-			 * reconfigure a gauge that has reset itself. Whether the
-			 * 71 % -> 0 % jump of 12-09 was such a reset is open.
+			 * Battery swap threshold. The boot loader writes 2.8 V
+			 * (0x8c). Measured 2026-12-11: when the cell voltage dips
+			 * below the threshold under load, the gauge takes its
+			 * estimate again from that moment's voltage (71.5 % -> 1 %
+			 * in 0.6 s, reproduced twice with the threshold raised to
+			 * 3.40 V; no status bit records it), and Android powers
+			 * the phone off at 0 %. That is the 71 % -> 0 % of 12-09
+			 * and 12-10 as far as it can be told: the gauge's normal
+			 * tracking is 2 % a minute, and the samples then were 3.07
+			 * and 3.12 V on a battery whose shortest dips go deeper
+			 * than its samples. A dip is not a swap (a pulled battery
+			 * reads 0 V), so the threshold is set 300 mV lower. Dips
+			 * below 2.5 V would still do it; the PMIC's own
+			 * under-voltage cut-off and Android's 0 % shutdown are
+			 * untouched.
 			 */
-			pantech,vreset-millivolt = <2800>;
+			pantech,vreset-millivolt = <2500>;
 			/* charging status comes from the charger (smb347-usb) */
 			power-supplies = <&smb347>;
 			/*

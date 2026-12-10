@@ -316,6 +316,22 @@ static int max17040_get_of_data(struct max17040_chip *chip)
  * take the level down on a terminal voltage below the model's empty
  * voltage (then RI stays clear)? The log lines below are there to tell.
  *
+ * 2026-12-11, measured on the phone (USB input of the charger suspended so
+ * that the battery alone feeds the phone, VRESET raised to 3.40 V for the
+ * test): the level went from 71.5 % to 1 % within 0.6 s as soon as the load
+ * pulled the cell below the threshold (sampled average 3.50 to 3.63 V), twice
+ * out of two runs; with the threshold below the dips (2.8 V, lowest ADC
+ * sample 3.30 V, or 3.40 V and a lowest sample of 3.56 V) the level moved by
+ * about 2 % a minute. So a dip below VRESET makes the gauge take its
+ * estimate again from the voltage of that moment. It does NOT set RI (nor
+ * VR, with EnVR on), and it keeps VRESET, RCOMP and the model: the gauge
+ * leaves no trace of it. What the log lines below can show is a real power-on
+ * reset only.
+ *
+ * The threshold is there to notice a battery swap. On this phone a dip under
+ * load is not a swap, so the board sets it lower than the boot loader's
+ * 2.8 V (device tree).
+ *
  * With "pantech,vreset-millivolt": RI is cleared at probe. When it is set
  * again, the reset is logged, the threshold, RCOMP and the alert level are
  * written back and RI is cleared.
@@ -761,6 +777,13 @@ static int max17040_resume(struct device *dev)
 
 	if (client->irq && device_may_wakeup(dev))
 		disable_irq_wake(client->irq);
+
+	/*
+	 * The first sample after a sleep is not compared with the one from
+	 * before it (12-11: "level jump 69% -> 74%" across 169 s of sleep on
+	 * the charger was five single steps).
+	 */
+	chip->soc_sampled = false;
 
 	if (client->irq && chip->data.has_soc_alert)
 		max17040_set_soc_alert(chip, 1);
