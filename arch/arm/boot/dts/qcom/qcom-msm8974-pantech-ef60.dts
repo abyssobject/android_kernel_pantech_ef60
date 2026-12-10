@@ -656,6 +656,20 @@
 			reg = <0x06>;
 			summit,enable-usb-charging;
 			summit,enable-charge-control = <SMB3XX_CHG_ENABLE_SW>;
+
+			/*
+			 * 5 V for an attached USB device (host mode): the
+			 * chip's boost, CMD_A bit 4, as stock
+			 * (smb349_otg_power(), 0x30 = 0x91). Current limit
+			 * 750 mA as stock sets it while host mode is on
+			 * (CFG_OTG 0x0a = 0xbf).
+			 */
+			usb_otg_vbus: usb-vbus {
+				regulator-name = "usb_otg_vbus";
+				regulator-min-microamp = <750000>;
+				regulator-max-microamp = <750000>;
+				vin-supply = <&usb_host_path>;
+			};
 		};
 	};
 };
@@ -770,6 +784,20 @@
  * "led:flash_torch"). Torch mode only; the vendor kernel drives it on this
  * board without a boost regulator.
  */
+/*
+ * USB host mode: PM8941 USB input off and system on battery power while the
+ * SMB347 boost feeds VBUS (stock: qpnp-charger.c switch_usb_to_host_mode()).
+ * reg: USB charge path block, charger block. The PM8941 charger itself
+ * (smbb, charger@1000) stays disabled on this board.
+ */
+&pm8941_0 {
+	usb_host_path: usb-host-path@1300 {
+		compatible = "pantech,ef60-usb-host-path";
+		reg = <0x1300>, <0x1000>;
+		regulator-name = "usb_host_path";
+	};
+};
+
 &pm8941_1 {
 	flash-led@d300 {
 		compatible = "qcom,pm8941-flash-led";
@@ -1181,11 +1209,14 @@
 	phys = <&usb_hs1_phy>;
 	phy-select = <&tcsr 0xb000 0>;
 	/*
-	 * Bring-up: peripheral only. VBUS/ID come from the pm8941 SMBB extcon, which does not
-	 * report a cable on this board (external SMB349 charger), so in OTG mode the device
-	 * controller never starts and ADB cannot enumerate. Host/OTG can return later.
+	 * Dual role. Device unless the ID pin is grounded (an OTG adapter):
+	 * ID is the PM8941 misc block's USB_ID interrupt (usb_id), as on stock
+	 * (qpnp-misc); VBUS for the attached device comes from the SMB347's
+	 * boost (vbus-supply), which first takes the PM8941's USB input out of
+	 * the way (usb_host_path). No HNP/SRP/ADP: the role follows the ID pin.
 	 */
-	dr_mode = "peripheral";
+	dr_mode = "otg";
+	vbus-supply = <&usb_otg_vbus>;
 
 	hnp-disable;
 	srp-disable;
@@ -1202,8 +1233,10 @@
 	 * on the following ones, and stayed invisible to the PC until it was
 	 * restarted. (The PM8941 USB_IN detection of the SoC .dtsi boards
 	 * reads 0 here whatever the cable does: the SMB349 sits in between.)
+	 *
+	 * Second entry: the ID pin (EXTCON_USB_HOST).
 	 */
-	extcon = <&usb_cable>;
+	extcon = <&usb_cable>, <&usb_id>;
 
 	/* the controller interrupt may end a system sleep (bus resume, reset) */
 	wakeup-source;
@@ -1230,8 +1263,12 @@
 	v1p8-supply = <&pm8941_l6>;
 	v3p3-supply = <&pm8941_l24>;
 
-	/* session valid is set from the cable pin (VBUSVLDEXT), see &usb */
-	extcon = <&usb_cable>;
+	/*
+	 * session valid is set from the cable pin (VBUSVLDEXT), see &usb.
+	 * Second entry: the ID pin; no charger detection while it is grounded
+	 * (host mode, VBUS is our own boost).
+	 */
+	extcon = <&usb_cable>, <&usb_id>;
 
 	qcom,init-seq = /bits/ 8 <0x1 0x64>;
 

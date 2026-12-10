@@ -211,6 +211,8 @@ struct smb347_charger {
 	bool			usb_online;
 	bool			irq_unsupported;
 	bool			usb_vbus_enabled;
+	/* host mode: the boost was switched off because the battery is low */
+	bool			usb_vbus_cut;
 
 	unsigned int		max_charge_current;
 	unsigned int		max_charge_voltage;
@@ -359,6 +361,14 @@ static int smb347_update_ps_status(struct smb347_charger *smb)
 		dc = !(val & IRQSTAT_E_DCIN_UV_STAT);
 	if (smb->use_usb)
 		usb = !(val & IRQSTAT_E_USBIN_UV_STAT);
+
+	/*
+	 * USB host mode: the 5 V on the connector is this chip's own boost
+	 * output, not a charger. The vendor kernel ignores the cable pin
+	 * (SYSOK) while host mode is on (qpnp_sysok_irq_handler()).
+	 */
+	if (smb->usb_vbus_enabled)
+		usb = false;
 
 	ret = smb->mains_online != dc || smb->usb_online != usb;
 	smb->mains_online = dc;
@@ -971,6 +981,35 @@ static int smb347_limit_set(struct smb347_charger *smb,
 	return 0;
 }
 
+/*
+ * USB host mode and a low battery, as the vendor kernel
+ * (CONFIG_PANTECH_USB_SMB_OTG_DISABLE_LOW_BATTERY, dwc3_otg.c and
+ * max17058_battery_pantech.c): no VBUS for the attached device below 10 %.
+ * Refused when host mode starts, switched off when the level falls while it
+ * runs. The boost stays off until the device is unplugged.
+ */
+#define SMB347_USB_VBUS_MIN_LEVEL	10
+
+static bool smb347_usb_vbus_battery_low(struct smb347_charger *smb)
+{
+	int level = smb347_battery_level(smb);
+
+	return level >= 0 && level < SMB347_USB_VBUS_MIN_LEVEL;
+}
+
+static void smb347_usb_vbus_check_battery(struct smb347_charger *smb)
+{
+	if (!READ_ONCE(smb->usb_vbus_enabled) || smb->usb_vbus_cut ||
+	    !smb347_usb_vbus_battery_low(smb))
+		return;
+
+	if (!regmap_clear_bits(smb->regmap, CMD_A, CMD_A_OTG_ENABLED)) {
+		smb->usb_vbus_cut = true;
+		dev_warn(smb->dev, "USB host power off: battery below %d%%\n",
+			 SMB347_USB_VBUS_MIN_LEVEL);
+	}
+}
+
 static void smb347_limit_work(struct work_struct *work)
 {
 	struct smb347_charger *smb = container_of(work, struct smb347_charger,
@@ -979,6 +1018,7 @@ static void smb347_limit_work(struct work_struct *work)
 	mutex_lock(&smb->ef60_lock);
 	smb347_limit_update(smb);
 	smb347_eoc_update(smb);
+	smb347_usb_vbus_check_battery(smb);
 	mutex_unlock(&smb->ef60_lock);
 
 	__pm_relax(smb->limit_ws);
@@ -993,7 +1033,8 @@ static int smb347_limit_notify(struct notifier_block *nb, unsigned long event,
 
 	if (event == PSY_EVENT_PROP_CHANGED &&
 	    psy->desc->type == POWER_SUPPLY_TYPE_BATTERY &&
-	    (READ_ONCE(smb->limit_end) < 100 || READ_ONCE(smb->eoc)))
+	    (READ_ONCE(smb->limit_end) < 100 || READ_ONCE(smb->eoc) ||
+	     READ_ONCE(smb->usb_vbus_enabled)))
 		queue_work(system_freezable_power_efficient_wq, &smb->limit_work);
 
 	return NOTIFY_OK;
@@ -2075,6 +2116,12 @@ static int smb347_usb_vbus_regulator_enable(struct regulator_dev *rdev)
 	struct smb347_charger *smb = rdev_get_drvdata(rdev);
 	int ret, max_uA;
 
+	if (smb347_usb_vbus_battery_low(smb)) {
+		dev_warn(smb->dev, "USB host power refused: battery below %d%%\n",
+			 SMB347_USB_VBUS_MIN_LEVEL);
+		return -EBUSY;
+	}
+
 	ret = smb347_set_writable(smb, true, true);
 	if (ret < 0)
 		return ret;
@@ -2107,6 +2154,26 @@ static int smb347_usb_vbus_regulator_enable(struct regulator_dev *rdev)
 
 	max_uA = ret;
 
+	/*
+	 * Something else already powers VBUS (a self-powered hub, a Y cable,
+	 * a host port): never drive the boost against it. Host mode goes on
+	 * with the power that is there; charging stays off as in any host
+	 * mode.
+	 */
+	if (smb->use_usb) {
+		unsigned int stat;
+
+		ret = regmap_read(smb->regmap, IRQSTAT_E, &stat);
+		if (ret < 0)
+			goto done;
+		if (!(stat & IRQSTAT_E_USBIN_UV_STAT)) {
+			smb->usb_vbus_cut = true;
+			smb->usb_vbus_enabled = true;
+			dev_info(smb->dev, "USB host mode: VBUS is powered from outside, boost left off\n");
+			goto done;
+		}
+	}
+
 	ret = smb347_usb_vbus_set_new_current_limit(smb, 250000);
 	if (ret < 0) {
 		dev_err(smb->dev, "failed to preset USB VBUS current limit\n");
@@ -2119,6 +2186,7 @@ static int smb347_usb_vbus_regulator_enable(struct regulator_dev *rdev)
 		goto done;
 	}
 
+	smb->usb_vbus_cut = false;
 	smb->usb_vbus_enabled = true;
 
 	ret = smb347_usb_vbus_set_new_current_limit(smb, max_uA);
@@ -2126,6 +2194,7 @@ static int smb347_usb_vbus_regulator_enable(struct regulator_dev *rdev)
 		dev_err(smb->dev, "failed to restore USB VBUS current limit\n");
 		goto done;
 	}
+	dev_info(smb->dev, "USB host power on (limit %d mA)\n", max_uA / 1000);
 done:
 	smb347_set_writable(smb, false, true);
 
@@ -2147,7 +2216,10 @@ static int smb347_usb_vbus_regulator_disable(struct regulator_dev *rdev)
 		goto done;
 	}
 
+	if (smb->usb_vbus_enabled)
+		dev_info(smb->dev, "USB host power off\n");
 	smb->usb_vbus_enabled = false;
+	smb->usb_vbus_cut = false;
 
 	if (device_property_read_bool(&rdev->dev, "summit,needs-inok-toggle")) {
 		unsigned int sysok = 0;
@@ -2210,6 +2282,8 @@ static const struct power_supply_desc smb347_usb_desc = {
 static const struct regulator_desc smb347_usb_vbus_regulator_desc = {
 	.name		= "smb347-usb-vbus",
 	.of_match	= of_match_ptr("usb-vbus"),
+	/* "vin-supply" of the usb-vbus node: enabled before the boost */
+	.supply_name	= "vin",
 	.ops		= &smb347_usb_vbus_regulator_ops,
 	.type		= REGULATOR_VOLTAGE,
 	.owner		= THIS_MODULE,

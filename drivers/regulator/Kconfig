@@ -1020,6 +1020,15 @@ config REGULATOR_MTK_DVFSRC
 	  of Mediatek. It allows for voting on regulator state
 	  between multiple users.
 
+config REGULATOR_PANTECH_EF60_USB_HOST_PATH
+	tristate "Pantech IM-A900 PM8941 USB input path for USB host mode"
+	depends on MFD_SPMI_PMIC || COMPILE_TEST
+	depends on OF
+	help
+	  Switches the PM8941's USB input off and the system to battery power
+	  while the phone supplies VBUS to an attached USB device from its
+	  external charger (SMB347), as the vendor kernel does in host mode.
+
 config REGULATOR_PALMAS
 	tristate "TI Palmas PMIC Regulators"
 	depends on MFD_PALMAS

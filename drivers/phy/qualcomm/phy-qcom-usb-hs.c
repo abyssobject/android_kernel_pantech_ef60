@@ -84,6 +84,12 @@ struct qcom_usb_hs_phy {
 	 * PHY is off too, so that a new cable is detected again.
 	 */
 	bool chg_detect;
+	/*
+	 * ID pin (second extcon entry, optional). Grounded = this port is the
+	 * host and feeds VBUS itself: what the cable pin then shows is our own
+	 * supply, not a charger, and a host must not drive D+ for detection.
+	 */
+	struct extcon_dev *id_edev;
 	struct notifier_block cable_nb;
 	struct mutex chg_lock;
 	bool chg_pending;
@@ -339,6 +345,8 @@ static int qcom_usb_hs_phy_power_on(struct phy *phy)
 	 * the PHY is also powered on again on a live bus (runtime resume).
 	 */
 	if (uphy->chg_detect && uphy->vbus_edev &&
+	    !(uphy->id_edev &&
+	      extcon_get_state(uphy->id_edev, EXTCON_USB_HOST) > 0) &&
 	    extcon_get_state(uphy->vbus_edev, EXTCON_USB) > 0) {
 		bool detected = false;
 
@@ -469,6 +477,12 @@ static int qcom_usb_hs_phy_probe(struct ulpi *ulpi)
 	uphy->chg_detect = of_property_read_bool(ulpi->dev.of_node,
 						 "qcom,charger-detection");
 	if (uphy->chg_detect && uphy->vbus_edev) {
+		uphy->id_edev = extcon_get_edev_by_phandle(&ulpi->dev, 1);
+		if (IS_ERR(uphy->id_edev)) {
+			if (PTR_ERR(uphy->id_edev) == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+			uphy->id_edev = NULL;
+		}
 		uphy->cable_nb.notifier_call = qcom_usb_hs_phy_cable_notifier;
 		ret = devm_extcon_register_notifier(&ulpi->dev, uphy->vbus_edev,
 						    EXTCON_USB, &uphy->cable_nb);
