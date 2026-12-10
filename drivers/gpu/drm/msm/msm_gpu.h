@@ -531,8 +531,12 @@ msm_context_is_vmbind(struct msm_context *ctx)
  * is mapped to ring nr and scheduler priority as such:
  *
  *   ring_nr    = userspace_prio / NR_SCHED_PRIORITIES
- *   sched_prio = NR_SCHED_PRIORITIES -
- *                (userspace_prio % NR_SCHED_PRIORITIES) - 1
+ *   sched_prio = DRM_SCHED_PRIORITY_HIGH +
+ *                (userspace_prio % NR_SCHED_PRIORITIES)
+ *
+ * enum drm_sched_priority has the same direction as the UABI (a lower value
+ * is a higher priority, DRM_SCHED_PRIORITY_KERNEL being 0), so nothing is
+ * inverted and the kernel level is not handed out to userspace.
  *
  * This allows generations without preemption (nr_rings==1) to have some
  * amount of prioritization, and provides more priority levels for gens
@@ -547,16 +551,11 @@ static inline int msm_gpu_convert_priority(struct msm_gpu *gpu, int prio,
 
 	rn = div_u64_rem(prio, NR_SCHED_PRIORITIES, &sp);
 
-	/* invert sched priority to map to higher-numeric-is-higher-
-	 * priority convention
-	 */
-	sp = NR_SCHED_PRIORITIES - sp - 1;
-
 	if (rn >= gpu->nr_rings)
 		return -EINVAL;
 
 	*ring_nr = rn;
-	*sched_prio = sp;
+	*sched_prio = DRM_SCHED_PRIORITY_HIGH + sp;
 
 	return 0;
 }
