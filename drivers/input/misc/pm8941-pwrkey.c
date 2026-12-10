@@ -77,6 +77,7 @@ struct pm8941_pwrkey {
 	unsigned int subtype;
 	struct notifier_block reboot_notifier;
 	bool ps_hold_notifier;
+	bool ps_hold_poweroff_only;
 
 	u32 code;
 	u32 sw_debounce_time_us;
@@ -93,6 +94,17 @@ static int pm8941_reboot_notify(struct notifier_block *nb,
 	unsigned int enable_reg;
 	unsigned int reset_type;
 	int error;
+
+	/*
+	 * ef60: a restart keeps the bootloader's PS_HOLD configuration (see
+	 * the probe). A power off has to be programmed: the bootloader leaves
+	 * the type at warm reset, so dropping PS_HOLD restarted the phone
+	 * instead of switching it off (2026-12-11: "reboot: Power down", then
+	 * WARM_RESET_REASON1 = PS_HOLD, POFF_REASON1 = 0, type register 0x01).
+	 */
+	if (pwrkey->ps_hold_poweroff_only &&
+	    code != SYS_POWER_OFF && code != SYS_HALT)
+		return NOTIFY_DONE;
 
 	/* PMICs with revision 0 have the enable bit in same register as ctrl */
 	if (pwrkey->revision == 0)
@@ -395,12 +407,13 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 	}
 
 	/*
-	 * ef60: leave PS_HOLD as the bootloader configured it. A PMIC hard
-	 * reset on restart loses the IMEM restart reason the Pantech LK reads,
-	 * so "reboot bootloader" ended up in a normal boot.
+	 * ef60: on a restart leave PS_HOLD as the bootloader configured it. A
+	 * PMIC hard reset on restart loses the IMEM restart reason the Pantech
+	 * LK reads, so "reboot bootloader" ended up in a normal boot. Only the
+	 * power off type is programmed (see pm8941_reboot_notify).
 	 */
-	pwrkey->ps_hold_notifier = pwrkey->data->supports_ps_hold_poff_config &&
-				   !of_machine_is_compatible("pantech,ef60");
+	pwrkey->ps_hold_notifier = pwrkey->data->supports_ps_hold_poff_config;
+	pwrkey->ps_hold_poweroff_only = of_machine_is_compatible("pantech,ef60");
 	if (pwrkey->ps_hold_notifier) {
 		pwrkey->reboot_notifier.notifier_call = pm8941_reboot_notify;
 		error = register_reboot_notifier(&pwrkey->reboot_notifier);
