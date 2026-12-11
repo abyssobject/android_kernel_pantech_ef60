@@ -122,7 +122,7 @@ static int ef60_on(struct ef60_r63311 *ctx)
 	/* Downstream order: display on, then exit sleep + 120 ms */
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
-	mipi_dsi_msleep(&dsi_ctx, 120);
+	mipi_dsi_usleep_range(&dsi_ctx, 120000, 121000);
 
 	return dsi_ctx.accum_err;
 }
@@ -183,22 +183,27 @@ static int ef60_prepare(struct drm_panel *panel)
 	 *   -> vcip (34) -> 5 ms -> 20 ms -> reset released -> 10 ms
 	 * (logic supply first, analog VCI last). The vendor qcom,mdss-dsi-reset-sequence
 	 * property is not used by the EF60 code path: there is no extra reset pulse.
+	 *
+	 * The waits are the stock values as hrtimer sleeps. With msleep() and
+	 * HZ = 100 each of them was rounded up by one or two ticks (measured:
+	 * 60 / 20 / 60 ms for 50 / 10 / 25), about 70 ms on every screen-on,
+	 * during which Android drops touches (the windows are not touchable
+	 * until the display power-on has returned).
 	 */
 	ret = regulator_enable(ctx->supplies[EF60_VDDIO_SW].consumer);
 	if (ret)
 		return ret;
-	msleep(50);
+	usleep_range(50000, 51000);
 	ret = regulator_enable(ctx->supplies[EF60_VDDIO].consumer);
 	if (ret)
 		goto err_sw;
-	msleep(10);
+	usleep_range(10000, 11000);
 	ret = regulator_enable(ctx->supplies[EF60_VCI].consumer);
 	if (ret)
 		goto err_vddio;
-	msleep(5);
-	msleep(20);
+	usleep_range(25000, 26000);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);	/* release reset */
-	msleep(10);
+	usleep_range(10000, 11000);
 
 	ret = ef60_on(ctx);
 	if (ret < 0) {
