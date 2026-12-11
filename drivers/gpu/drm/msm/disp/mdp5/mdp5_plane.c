@@ -20,6 +20,9 @@ struct mdp5_plane {
 };
 #define to_mdp5_plane(x) container_of(x, struct mdp5_plane, base)
 
+/* largest src:dest ratio the pipe scaler does without decimation */
+#define MDP5_DOWNSCALE_RATIO_MAX	4
+
 static int mdp5_plane_mode_set(struct drm_plane *plane,
 		struct drm_crtc *crtc, struct drm_framebuffer *fb,
 		struct drm_rect *src, struct drm_rect *dest);
@@ -219,8 +222,19 @@ static int mdp5_plane_atomic_check_with_state(struct drm_crtc_state *crtc_state,
 		return -ERANGE;
 	}
 
+	/*
+	 * max_scale is the largest src:dest factor, i.e. the downscale limit.
+	 * The pipe scaler takes at most 4:1 (vendor mdss driver:
+	 * MAX_DOWNSCALE_RATIO 4, "too much downscaling" otherwise; more only
+	 * with decimation, which is not implemented here, hdecm/vdecm = 0).
+	 * With 8:1 accepted, a composer put a preview layer that shrinks while
+	 * a list is scrolled on a plane (820x1457 -> 118x209); measured on
+	 * MSM8974: no underrun up to 4.86:1, INTF underruns (black frames) on
+	 * every frame from about 5:1 on. Refuse what the scaler cannot do, so
+	 * that the composer's test commit fails and it composes with the GPU.
+	 */
 	min_scale = FRAC_16_16(1, 8);
-	max_scale = FRAC_16_16(8, 1);
+	max_scale = FRAC_16_16(MDP5_DOWNSCALE_RATIO_MAX, 1);
 
 	ret = drm_atomic_helper_check_plane_state(state, crtc_state,
 						  min_scale, max_scale,
@@ -461,7 +475,7 @@ static int mdp5_plane_atomic_async_check(struct drm_plane *plane,
 		return -EINVAL;
 
 	min_scale = FRAC_16_16(1, 8);
-	max_scale = FRAC_16_16(8, 1);
+	max_scale = FRAC_16_16(MDP5_DOWNSCALE_RATIO_MAX, 1);
 
 	ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
 						  min_scale, max_scale,
