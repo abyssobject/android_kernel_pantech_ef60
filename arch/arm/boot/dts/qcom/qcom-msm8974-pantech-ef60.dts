@@ -112,6 +112,7 @@
 
 	aliases {
 		mmc0 = &sdhc_1;
+		mmc1 = &sdhc_2;	/* microSD slot; keeps the eMMC mmcblk0 */
 		serial0 = &blsp2_uart4;	/* serial@f9960000, downstream console */
 		/*
 		 * Fixed I2C bus numbers. Android's SELinux policy labels sysfs
@@ -1113,7 +1114,51 @@
 	pinctrl-1 = <&sdc1_off>;
 };
 
+/*
+ * microSD slot (SDC2), values of the vendor msm8974-ef60s.dtsi &sdhc_2:
+ * card supply PM8941 L21 2.95 V, I/O supply L13 1.8/2.95 V, card detect
+ * on TLMM gpio 62 active low ("cd-gpios = <&msmgpio 62 0x1>").
+ */
+&sdhc_2 {
+	status = "okay";
+
+	vmmc-supply = <&pm8941_l21>;
+	vqmmc-supply = <&pm8941_l13>;
+
+	cd-gpios = <&tlmm 62 GPIO_ACTIVE_LOW>;
+
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&sdc2_on>;
+	pinctrl-1 = <&sdc2_off>;
+};
+
 &tlmm {
+	/*
+	 * Vendor: qcom,pad-drv-on = <0x7 0x4 0x4> (16, 10, 10 mA),
+	 * qcom,pad-pull-on = <0x0 0x3 0x3> (none, up, up); card detect pin as
+	 * board-8974-gpiomux.c sd_card_det_active_config (GPIO, 2 mA, no pull).
+	 */
+	sdc2_on: sdc2-on-state {
+		clk-pins {
+			pins = "sdc2_clk";
+			drive-strength = <16>;
+			bias-disable;
+		};
+
+		cmd-data-pins {
+			pins = "sdc2_cmd", "sdc2_data";
+			drive-strength = <10>;
+			bias-pull-up;
+		};
+
+		cd-pins {
+			pins = "gpio62";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+
 	sdc1_on: sdc1-on-state {
 		clk-pins {
 			pins = "sdc1_clk";
