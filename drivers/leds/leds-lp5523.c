@@ -165,6 +165,11 @@ struct lp5523_rainbow {
 	bool on;
 	bool charging;		/* charging-mode breathing instead of the boot rainbow */
 	unsigned int step;
+	/* rgb_blink: asked for (runs when no effect is on) */
+	bool blink;
+	u8 blink_rgb[3];
+	unsigned int blink_on_ms;
+	unsigned int blink_off_ms;
 };
 
 /* one LP5523 per phone carries the home key */
@@ -270,7 +275,122 @@ static bool lp5523_rainbow_owns(struct lp55xx_chip *chip, unsigned int leds)
 {
 	struct lp5523_rainbow *rb = lp5523_rainbow;
 
-	return rb && rb->chip == chip && rb->on && (leds & LP5523_RAINBOW_LEDS);
+	return rb && rb->chip == chip && (rb->on || rb->blink) && (leds & LP5523_RAINBOW_LEDS);
+}
+
+/*
+ * Blinking of the home key RGB LED, "rgb_blink" (ef60).
+ *
+ * The lights HAL used the timer trigger on each of the six channels. Those are six software
+ * timers, each started when its channel is set up: the red, green and blue of one colour were
+ * on at different times (a magenta notification showed red, then blue), the left and the right
+ * LED too, and the timers stop while the phone is suspended.
+ *
+ * Here the chip blinks: one engine per colour (engine 1 red D7+D8, engine 2 green D1+D3,
+ * engine 3 blue D2+D4), each with the program
+ *   map, mux_map_start, [2] set_pwm level, wait on, set_pwm 0, wait off, branch 2
+ * and all of them started by the one write of OP_MODE, so the colours are on together for as
+ * long as it runs, with the phone suspended as well.
+ *
+ * Measured on the phone (scripts/dev/lp5523_branch_probe.sh): the step of a branch counts from
+ * the start of the engine's program, the address of mux_map_start is absolute, a wait of 31
+ * units with the prescaler is 484 ms and a branch with count n runs its loop n + 1 times.
+ */
+#define LP5523_RUN_ENG3			0x02
+#define LP5523_BLINK_UNIT_US		15625U
+#define LP5523_BLINK_WAIT_MAX		31U
+#define LP5523_BLINK_LOOPS_MAX		64U
+#define LP5523_BLINK_MS_MAX		30000U
+
+static u8 *lp5523_blink_wait(u8 *p, const u8 *prog, unsigned int ms)
+{
+	unsigned int units = DIV_ROUND_CLOSEST(min(ms, LP5523_BLINK_MS_MAX) * 1000,
+					       LP5523_BLINK_UNIT_US);
+	unsigned int full, rest;
+
+	units = clamp(units, 1U, LP5523_BLINK_WAIT_MAX * LP5523_BLINK_LOOPS_MAX);
+	full = units / LP5523_BLINK_WAIT_MAX;
+	rest = units % LP5523_BLINK_WAIT_MAX;
+	if (full) {
+		unsigned int step = (p - prog) / 2;
+
+		*p++ = 0x40 | LP5523_BLINK_WAIT_MAX << 1;
+		*p++ = 0x00;
+		if (full > 1) {
+			unsigned int branch = 0xa000 | (full - 1) << 7 | step;
+
+			*p++ = branch >> 8;
+			*p++ = branch & 0xff;
+		}
+	}
+	if (rest) {
+		*p++ = 0x40 | rest << 1;
+		*p++ = 0x00;
+	}
+	return p;
+}
+
+/* chip->lock held */
+static int lp5523_blink_run(struct lp5523_rainbow *rb)
+{
+	static const u16 map[3] = { 0x0c0, 0x005, 0x00a };
+	static const u8 run_bit[3] = { LP5523_RUN_ENG1, LP5523_RUN_ENG2, LP5523_RUN_ENG3 };
+	struct lp55xx_chip *chip = rb->chip;
+	u8 run = 0;
+	int i, ret = 0;
+
+	lp55xx_stop_all_engine(chip);
+	for (i = 0; i < LP5523_MAX_LEDS; i++)
+		if (LP5523_RAINBOW_LEDS & BIT(i))
+			ret |= lp55xx_write(chip, LP5523_REG_LED_PWM_BASE + i, 0);
+	for (i = 0; i < 3; i++) {
+		u8 prog[LP55xx_BYTES_PER_PAGE] = { };
+		u8 *p = prog;
+
+		if (!rb->blink_rgb[i])
+			continue;
+		*p++ = map[i] >> 8;
+		*p++ = map[i] & 0xff;
+		*p++ = 0x9c;
+		*p++ = i * (LP55xx_BYTES_PER_PAGE / 2);
+		*p++ = 0x40;
+		*p++ = rb->blink_rgb[i];
+		p = lp5523_blink_wait(p, prog, rb->blink_on_ms);
+		*p++ = 0x40;
+		*p++ = 0x00;
+		p = lp5523_blink_wait(p, prog, rb->blink_off_ms);
+		*p++ = 0xa0;
+		*p++ = 0x02;
+		ret |= lp5523_rainbow_load(chip, LP55XX_ENGINE_1 + i, prog);
+		run |= run_bit[i];
+	}
+	ret |= lp55xx_write(chip, LP5523_REG_ENABLE, LP5523_ENABLE | run);
+	ret |= lp55xx_write(chip, LP5523_REG_OP_MODE, run);
+	return ret;
+}
+
+/* chip->lock held: after a blink, also the channels that are off */
+static void lp5523_restore_rgb_all(struct lp5523_rainbow *rb);
+
+/* chip->lock held: the RGB PWMs back to what the LED class last asked for */
+static void lp5523_restore_rgb(struct lp5523_rainbow *rb)
+{
+	struct lp55xx_chip *chip = rb->chip;
+	struct lp55xx_led *led;
+	int i, j;
+
+	for (i = 0, led = rb->leds; i < chip->num_leds; i++, led++) {
+		if (led->mc_cdev.num_colors) {
+			for (j = 0; j < led->mc_cdev.num_colors; j++)
+				lp55xx_write(chip, LP5523_REG_LED_PWM_BASE +
+					     led->mc_cdev.subled_info[j].channel,
+					     led->mc_cdev.subled_info[j].brightness);
+		} else if (led->brightness &&
+			   (LP5523_RAINBOW_LEDS & BIT(led->chan_nr))) {
+			lp55xx_write(chip, LP5523_REG_LED_PWM_BASE + led->chan_nr,
+				     led->brightness);
+		}
+	}
 }
 
 /* End the rainbow: engines off, RGB PWMs back to what the LED class last asked for. */
@@ -278,7 +398,7 @@ static void lp5523_rainbow_stop(struct lp5523_rainbow *rb)
 {
 	struct lp55xx_chip *chip = rb->chip;
 	struct lp55xx_led *led;
-	int i, j;
+	int i;
 
 	scoped_guard(mutex, &chip->lock) {
 		if (!rb->on)
@@ -297,18 +417,10 @@ static void lp5523_rainbow_stop(struct lp5523_rainbow *rb)
 				lp55xx_write(chip, LP5523_REG_LED_CURRENT_BASE + led->chan_nr,
 					     led->led_current);
 		}
-		for (i = 0, led = rb->leds; i < chip->num_leds; i++, led++) {
-			if (led->mc_cdev.num_colors) {
-				for (j = 0; j < led->mc_cdev.num_colors; j++)
-					lp55xx_write(chip, LP5523_REG_LED_PWM_BASE +
-						     led->mc_cdev.subled_info[j].channel,
-						     led->mc_cdev.subled_info[j].brightness);
-			} else if (led->brightness &&
-				   (LP5523_RAINBOW_LEDS & BIT(led->chan_nr))) {
-				lp55xx_write(chip, LP5523_REG_LED_PWM_BASE + led->chan_nr,
-					     led->brightness);
-			}
-		}
+		if (rb->blink)
+			lp5523_blink_run(rb);
+		else
+			lp5523_restore_rgb(rb);
 	}
 	cancel_delayed_work_sync(&rb->work);
 	dev_info(&chip->cl->dev, "%s off\n", rb->charging ? "charging LED dimming" : "boot rainbow");
@@ -346,6 +458,16 @@ static int lp5523_multicolor_brightness(struct lp55xx_led *led)
 				   led->mc_cdev.subled_info[i].channel,
 				   led->mc_cdev.subled_info[i].brightness);
 	return ret;
+}
+
+static void lp5523_restore_rgb_all(struct lp5523_rainbow *rb)
+{
+	int i;
+
+	for (i = 0; i < LP5523_MAX_LEDS; i++)
+		if (LP5523_RAINBOW_LEDS & BIT(i))
+			lp55xx_write(rb->chip, LP5523_REG_LED_PWM_BASE + i, 0);
+	lp5523_restore_rgb(rb);
 }
 
 static ssize_t lp5523_effect_show(struct device *dev, char *buf, bool charging)
@@ -403,6 +525,65 @@ static ssize_t charging_led_store(struct device *dev, struct device_attribute *a
 	return lp5523_effect_store(dev, buf, len, true);
 }
 static DEVICE_ATTR_RW(charging_led);
+
+static ssize_t rgb_blink_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct lp5523_rainbow *rb = lp5523_rainbow;
+
+	if (!rb || rb->chip->cl != to_i2c_client(dev))
+		return -ENODEV;
+	guard(mutex)(&rb->chip->lock);
+	if (!rb->blink)
+		return sysfs_emit(buf, "0\n");
+	return sysfs_emit(buf, "%u %u %u %u %u\n", rb->blink_rgb[0], rb->blink_rgb[1],
+			  rb->blink_rgb[2], rb->blink_on_ms, rb->blink_off_ms);
+}
+
+/*
+ * "<red> <green> <blue> <on ms> <off ms>" (levels 0..255): blink with this colour;
+ * "0": stop, the channels show the brightness of their LED class devices again.
+ * While the boot rainbow or the charging effect runs the request is kept and starts when the
+ * effect ends.
+ */
+static ssize_t rgb_blink_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t len)
+{
+	struct lp5523_rainbow *rb = lp5523_rainbow;
+	unsigned int v[5];
+	int n, ret = 0;
+
+	if (!rb || rb->chip->cl != to_i2c_client(dev))
+		return -ENODEV;
+	n = sscanf(buf, "%u %u %u %u %u", &v[0], &v[1], &v[2], &v[3], &v[4]);
+	if (n == 1 && !v[0]) {
+		guard(mutex)(&rb->chip->lock);
+		if (rb->blink) {
+			rb->blink = false;
+			if (!rb->on) {
+				lp55xx_stop_all_engine(rb->chip);
+				lp5523_restore_rgb_all(rb);
+			}
+		}
+		return len;
+	}
+	if (n != 5 || v[0] > 255 || v[1] > 255 || v[2] > 255 || !v[3] || !v[4] ||
+	    !(v[0] | v[1] | v[2]))
+		return -EINVAL;
+	scoped_guard(mutex, &rb->chip->lock) {
+		rb->blink = true;
+		rb->blink_rgb[0] = v[0];
+		rb->blink_rgb[1] = v[1];
+		rb->blink_rgb[2] = v[2];
+		rb->blink_on_ms = v[3];
+		rb->blink_off_ms = v[4];
+		if (!rb->on)
+			ret = lp5523_blink_run(rb);
+	}
+	if (ret)
+		dev_warn(dev, "rgb blink: register write failed\n");
+	return len;
+}
+static DEVICE_ATTR_RW(rgb_blink);
 
 static int lp5523_post_init_device(struct lp55xx_chip *chip)
 {
@@ -622,6 +803,7 @@ static struct attribute *lp5523_attributes[] = {
 	&dev_attr_master_fader_leds.attr,
 	&dev_attr_boot_rainbow.attr,
 	&dev_attr_charging_led.attr,
+	&dev_attr_rgb_blink.attr,
 	NULL,
 };
 
