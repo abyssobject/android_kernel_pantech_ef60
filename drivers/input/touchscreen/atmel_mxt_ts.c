@@ -1131,9 +1131,6 @@ static void mxt_gate_t100_message(struct mxt_data *data, u8 *message)
 				return;
 			}
 
-			/* no position in this line: it may be left on for days */
-			dev_dbg(dev, "gate: [%d] down\n", id);
-
 			data->dt.tracking = true;
 			data->dt.id = id;
 			data->dt.down = now;
@@ -1159,10 +1156,6 @@ static void mxt_gate_t100_message(struct mxt_data *data, u8 *message)
 		return;
 
 	data->dt.touching &= ~BIT(id);
-
-	dev_dbg(dev, "gate: [%d] up, tracked %d, down for %lld ms\n", id,
-		data->dt.tracking && id == data->dt.id,
-		ktime_ms_delta(now, data->dt.down));
 
 	if (!data->dt.tracking || id != data->dt.id)
 		return;
@@ -3449,8 +3442,6 @@ static void mxt_gate_enter(struct mxt_data *data, bool from_deep_sleep)
 	memset(&data->dt, 0, sizeof(data->dt));
 	data->gate = true;
 
-	dev_dbg(&data->client->dev, "gate enter\n");
-
 	enable_irq(data->irq);
 }
 
@@ -3458,8 +3449,6 @@ static void mxt_gate_enter(struct mxt_data *data, bool from_deep_sleep)
 static void mxt_gate_exit(struct mxt_data *data)
 {
 	disable_irq(data->irq);
-
-	dev_dbg(&data->client->dev, "gate exit: touching %lx\n", data->dt.touching);
 
 	data->gate = false;
 
