@@ -128,6 +128,16 @@ static int video_queue_setup(struct vb2_queue *q,
 						&video->active_fmt.fmt.pix_mp;
 	unsigned int i;
 
+	/*
+	 * Contiguous buffers are only accessed by the hardware and through
+	 * mappings of user space. A kernel mapping of each 16 MB frame does
+	 * not fit into the fragmented vmalloc space of 32-bit ARM reliably.
+	 * Cached (non-coherent) buffers are mapped on demand anyway, and
+	 * dma_alloc_noncontiguous() does not take this attribute.
+	 */
+	if (q->mem_ops == &vb2_dma_contig_memops)
+		q->dma_attrs = q->non_coherent_mem ? 0 : DMA_ATTR_NO_KERNEL_MAPPING;
+
 	if (*num_planes) {
 		if (*num_planes != format->num_planes)
 			return -EINVAL;
@@ -729,7 +739,10 @@ int msm_video_register(struct camss_video *video, struct v4l2_device *v4l2_dev,
 	}
 	q->ops = &msm_video_vb2_q_ops;
 	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-	q->io_modes = VB2_DMABUF | VB2_MMAP | VB2_READ;
+	q->io_modes = VB2_DMABUF | VB2_MMAP;
+	/* read() copies through the kernel mapping, see video_queue_setup() */
+	if (q->mem_ops != &vb2_dma_contig_memops)
+		q->io_modes |= VB2_READ;
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
 	q->buf_struct_size = sizeof(struct camss_buffer);
 	q->dev = video->camss->dev;
@@ -758,7 +771,9 @@ int msm_video_register(struct camss_video *video, struct v4l2_device *v4l2_dev,
 
 	vdev->fops = &msm_vid_fops;
 	vdev->device_caps = V4L2_CAP_VIDEO_CAPTURE_MPLANE | V4L2_CAP_STREAMING
-			  | V4L2_CAP_READWRITE | V4L2_CAP_IO_MC;
+			  | V4L2_CAP_IO_MC;
+	if (q->io_modes & VB2_READ)
+		vdev->device_caps |= V4L2_CAP_READWRITE;
 	vdev->ioctl_ops = &msm_vid_ioctl_ops;
 	vdev->release = msm_video_release;
 	vdev->v4l2_dev = v4l2_dev;
