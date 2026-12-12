@@ -576,12 +576,14 @@ static int ef60_probe(struct mipi_dsi_device *dsi)
 	 * Link-layer bits copied from the stock dsi-panel-r63311-1080p-video-ef60
 	 * node as mdss_dsi_host_init() programs them:
 	 *  - qcom,mdss-dsi-h-sync-pulse = <1>   -> VID_CFG0 PULSE_MODE_HSA_HE
-	 *  - no qcom,mdss-dsi-tx-eot-append     -> EOT_PACKET_CTRL = 0
 	 *  - no qcom,mdss-dsi-force-clock-lane-hs -> CLKLN_HS_FORCE_REQUEST clear
+	 * One bit differs: the stock node has no qcom,mdss-dsi-tx-eot-append, but
+	 * this panel expects the EoT packet. Without it the panel counts 10 DSI
+	 * protocol errors in every frame (DCS 05h, at 60 and at 75 Hz), with it
+	 * none.
 	 */
 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_LPM |
-			  MIPI_DSI_MODE_VIDEO_HSE | MIPI_DSI_MODE_NO_EOT_PACKET |
-			  MIPI_DSI_CLOCK_NON_CONTINUOUS;
+			  MIPI_DSI_MODE_VIDEO_HSE | MIPI_DSI_CLOCK_NON_CONTINUOUS;
 
 	ctx->panel.prepare_prev_first = true;
 	INIT_DELAYED_WORK(&ctx->bl_work, ef60_bl_work);
