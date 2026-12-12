@@ -109,7 +109,7 @@ struct vfe_line {
 	const struct camss_format_info *formats;
 	unsigned int nformats;
 	/* gen1 without an IOMMU: where the write masters point when no buffer is queued */
-	void *scratch_cpu;
+	void *scratch_cookie;
 	dma_addr_t scratch_addr;
 	size_t scratch_size;
 };

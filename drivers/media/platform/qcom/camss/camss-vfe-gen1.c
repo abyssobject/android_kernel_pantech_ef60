@@ -26,6 +26,10 @@
  * capture with an overflowing RDI ended with init killed by SIGSEGV. So
  * without an IOMMU every "no buffer" address is a scratch buffer of the size
  * of a frame, allocated for the time the line streams.
+ *
+ * Only the hardware writes there, so it has no kernel mapping: on 32-bit ARM
+ * that would need a free range of the size of a frame (16 MB for 13 MP) in the
+ * vmalloc space, which is too fragmented for it on a system in use.
  */
 static int vfe_scratch_alloc(struct vfe_line *line)
 {
@@ -36,16 +40,16 @@ static int vfe_scratch_alloc(struct vfe_line *line)
 	unsigned int i;
 
 	line->scratch_addr = 0;
-	line->scratch_cpu = NULL;
+	line->scratch_cookie = NULL;
 	if (device_iommu_mapped(dev))
 		return 0;
 
 	for (i = 0; i < pix->num_planes; i++)
 		size = max_t(size_t, size, pix->plane_fmt[i].sizeimage);
 	line->scratch_size = PAGE_ALIGN(size);
-	line->scratch_cpu = dma_alloc_coherent(dev, line->scratch_size, &line->scratch_addr,
-					       GFP_KERNEL);
-	if (!line->scratch_cpu) {
+	line->scratch_cookie = dma_alloc_attrs(dev, line->scratch_size, &line->scratch_addr,
+					       GFP_KERNEL, DMA_ATTR_NO_KERNEL_MAPPING);
+	if (!line->scratch_cookie) {
 		dev_err(dev, "no memory for the %zu byte scratch frame\n", line->scratch_size);
 		return -ENOMEM;
 	}
@@ -56,11 +60,11 @@ static void vfe_scratch_free(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
 
-	if (!line->scratch_cpu)
+	if (!line->scratch_cookie)
 		return;
-	dma_free_coherent(vfe->camss->dev, line->scratch_size, line->scratch_cpu,
-			  line->scratch_addr);
-	line->scratch_cpu = NULL;
+	dma_free_attrs(vfe->camss->dev, line->scratch_size, line->scratch_cookie,
+		       line->scratch_addr, DMA_ATTR_NO_KERNEL_MAPPING);
+	line->scratch_cookie = NULL;
 	line->scratch_addr = 0;
 }
 
