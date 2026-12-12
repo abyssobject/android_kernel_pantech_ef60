@@ -692,6 +692,44 @@ static enum mdp_mixer_stage_id get_start_stage(struct drm_crtc *crtc,
 	return STAGE_BASE;
 }
 
+/*
+ * Core clock one pipe needs. In the time of one display line it outputs
+ * dst_w pixels, and when it scales down vertically it has to run through
+ * src_h / dst_h source lines for them (vendor mdss_mdp_perf_calc_pipe()):
+ *
+ *	dst_w * max(1, src_h / dst_h) * line rate
+ *
+ * The pipe does not reach the full clock rate. Measured on MSM8974 with a
+ * 1080p NV12 plane scaled down at 240 MHz: 1080x1920@75 has no underruns up to
+ * 96.8 % of it and underruns from 97.1 %; at 60 Hz 99.3 % is fine and 100.1 %
+ * is not. The 5 % are the clk_inefficiency_factor most SoCs have in dpu1.
+ */
+#define MDP5_CLK_INEFFICIENCY_PCT	105
+
+static unsigned long mdp5_plane_core_clk(const struct drm_display_mode *mode,
+					 const struct drm_plane_state *pstate)
+{
+	u32 src_h = drm_rect_height(&pstate->src);	/* 16.16 */
+	u32 dst_w = drm_rect_width(&pstate->dst);
+	u32 dst_h = drm_rect_height(&pstate->dst);
+	u64 cycles;					/* per display line */
+
+	if (!dst_h || !mode->htotal)
+		return 0;
+
+	/* with two pipes each one does one half of the line */
+	if (to_mdp5_plane_state(pstate)->r_hwpipe)
+		dst_w = DIV_ROUND_UP(dst_w, 2);
+	cycles = dst_w;
+
+	if ((src_h >> 16) > dst_h)
+		cycles = div_u64((u64)dst_w * src_h, dst_h) >> 16;
+
+	/* kHz * 1000 * PCT / 100 */
+	return div_u64(cycles * mode->clock * 10 * MDP5_CLK_INEFFICIENCY_PCT,
+		       mode->htotal);
+}
+
 static int mdp5_crtc_atomic_check(struct drm_crtc *crtc,
 		struct drm_atomic_commit *state)
 {
@@ -714,12 +752,17 @@ static int mdp5_crtc_atomic_check(struct drm_crtc *crtc,
 
 	DBG("%s: check", crtc->name);
 
+	mdp5_cstate->core_clk_rate = 0;
+
 	drm_atomic_crtc_state_for_each_plane_state(plane, pstate, crtc_state) {
 		struct mdp5_plane_state *mdp5_pstate =
 				to_mdp5_plane_state(pstate);
 
 		if (!pstate->visible)
 			continue;
+
+		mdp5_cstate->core_clk_rate = max(mdp5_cstate->core_clk_rate,
+						 mdp5_plane_core_clk(mode, pstate));
 
 		pstates[cnt].plane = plane;
 		pstates[cnt].state = to_mdp5_plane_state(pstate);
@@ -742,6 +785,15 @@ static int mdp5_crtc_atomic_check(struct drm_crtc *crtc,
 	/* bail out early if there aren't any planes */
 	if (!cnt)
 		return 0;
+
+	/* more than the fastest rate the SoC supports: cannot be scanned out */
+	if (mdp5_kms->core_clk_max &&
+	    mdp5_cstate->core_clk_rate > mdp5_kms->core_clk_max) {
+		DRM_DEBUG_ATOMIC("%s: needs a core clock of %lu Hz, maximum %lu\n",
+				 crtc->name, mdp5_cstate->core_clk_rate,
+				 mdp5_kms->core_clk_max);
+		return -ERANGE;
+	}
 
 	hw_cfg = mdp5_cfg_get_hw_config(mdp5_kms->cfg);
 
@@ -1118,6 +1170,7 @@ mdp5_crtc_atomic_print_state(struct drm_printer *p,
 			   pipeline->r_mixer->name : "(null)");
 
 	drm_printf(p, "\tcmd_mode=%d\n", mdp5_cstate->cmd_mode);
+	drm_printf(p, "\tcore_clk_rate=%lu\n", mdp5_cstate->core_clk_rate);
 }
 
 static struct drm_crtc_state *

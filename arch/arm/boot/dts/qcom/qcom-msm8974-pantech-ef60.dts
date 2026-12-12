@@ -723,6 +723,34 @@
 	qcom,max-clk-rate = <240000000>;
 	power-domains = <&rpmpd MSM8974_VDDCX>;
 	required-opps = <&rpmpd_opp_nom>;
+
+	/*
+	 * 240 MHz is the minimum the driver runs the MDP at; it goes up only
+	 * while a plane needs more, e.g. a 1080p video shown 1080 pixels wide
+	 * at 75 Hz (278 MHz). Rates and corners of the stock clock table
+	 * (ftbl_mdss_mdp_clk; v2 fmax: NOMINAL 240 MHz, HIGH 320 MHz, and
+	 * VDD_DIG_HIGH is the RPM corner SUPER_TURBO).
+	 */
+	operating-points-v2 = <&mdp_opp_table>;
+
+	mdp_opp_table: opp-table {
+		compatible = "operating-points-v2";
+
+		opp-240000000 {
+			opp-hz = /bits/ 64 <240000000>;
+			required-opps = <&rpmpd_opp_nom>;
+		};
+
+		opp-266670000 {
+			opp-hz = /bits/ 64 <266670000>;
+			required-opps = <&rpmpd_opp_super_turbo>;
+		};
+
+		opp-320000000 {
+			opp-hz = /bits/ 64 <320000000>;
+			required-opps = <&rpmpd_opp_super_turbo>;
+		};
+	};
 };
 
 &mdss_dsi0 {

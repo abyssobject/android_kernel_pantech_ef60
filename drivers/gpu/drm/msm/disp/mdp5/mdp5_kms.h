@@ -57,6 +57,21 @@ struct mdp5_kms {
 	struct clk *vsync_clk;
 
 	/*
+	 * Core clock scaling, only with an OPP table (core_clk_max != 0): the
+	 * clock stays at core_clk_base and is raised while the planes of a
+	 * CRTC need more. core_clk_req is what each CRTC needs now,
+	 * core_clk_hold what it needed before the commit in progress (still
+	 * scanned out until that has completed).
+	 */
+#define MDP5_MAX_CRTCS	8
+	struct mutex core_clk_lock;	/* protects the fields below */
+	unsigned long core_clk_base;
+	unsigned long core_clk_max;
+	unsigned long core_clk_cur;
+	unsigned long core_clk_req[MDP5_MAX_CRTCS];
+	unsigned long core_clk_hold[MDP5_MAX_CRTCS];
+
+	/*
 	 * lock to protect access to global resources: ie., following register:
 	 *	- REG_MDP5_DISP_INTF_SEL
 	 */
@@ -131,6 +146,9 @@ struct mdp5_crtc_state {
 	u32 pp_done_irqmask;
 
 	bool cmd_mode;
+
+	/* core clock the visible planes need at this mode, in Hz */
+	unsigned long core_clk_rate;
 
 	/* should we not write CTL[n].START register on flush?  If the
 	 * encoder has changed this is set to true, since encoder->enable()

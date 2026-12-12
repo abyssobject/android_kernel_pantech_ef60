@@ -9,6 +9,7 @@
 #include <linux/interconnect.h>
 #include <linux/of_irq.h>
 #include <linux/of.h>
+#include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/workqueue.h>
 
@@ -163,10 +164,68 @@ static void mdp5_disable_commit(struct msm_kms *kms)
 	pm_runtime_put_sync(&mdp5_kms->pdev->dev);
 }
 
+/*
+ * Run the core clock (and, through the OPP table, the voltage corner) at the
+ * lowest supported rate that is enough for everything being scanned out, never
+ * below the base rate.
+ */
+static void mdp5_core_clk_update(struct mdp5_kms *mdp5_kms)
+{
+	unsigned long rate = mdp5_kms->core_clk_base;
+	struct dev_pm_opp *opp;
+	int i, ret;
+
+	lockdep_assert_held(&mdp5_kms->core_clk_lock);
+
+	for (i = 0; i < MDP5_MAX_CRTCS; i++)
+		rate = max3(rate, mdp5_kms->core_clk_req[i],
+			    mdp5_kms->core_clk_hold[i]);
+
+	opp = dev_pm_opp_find_freq_ceil(&mdp5_kms->pdev->dev, &rate);
+	if (IS_ERR(opp))
+		rate = mdp5_kms->core_clk_max;
+	else
+		dev_pm_opp_put(opp);
+
+	if (rate == mdp5_kms->core_clk_cur)
+		return;
+
+	ret = dev_pm_opp_set_rate(&mdp5_kms->pdev->dev, rate);
+	if (ret) {
+		dev_err_ratelimited(&mdp5_kms->pdev->dev,
+				    "core clock %lu -> %lu Hz failed: %d\n",
+				    mdp5_kms->core_clk_cur, rate, ret);
+		return;
+	}
+
+	DBG("core clock %lu -> %lu", mdp5_kms->core_clk_cur, rate);
+	mdp5_kms->core_clk_cur = rate;
+}
+
 static void mdp5_prepare_commit(struct msm_kms *kms, struct drm_atomic_commit *state)
 {
 	struct mdp5_kms *mdp5_kms = to_mdp5_kms(to_mdp_kms(kms));
 	struct mdp5_global_state *global_state;
+
+	if (mdp5_kms->core_clk_max) {
+		struct drm_crtc_state *crtc_state;
+		struct drm_crtc *crtc;
+		int i;
+
+		/* before the new planes are flushed: enough for old and new */
+		mutex_lock(&mdp5_kms->core_clk_lock);
+		for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+			if (WARN_ON_ONCE(i >= MDP5_MAX_CRTCS))
+				break;
+			mdp5_kms->core_clk_hold[i] =
+				max(mdp5_kms->core_clk_hold[i],
+				    mdp5_kms->core_clk_req[i]);
+			mdp5_kms->core_clk_req[i] = crtc_state->active ?
+				to_mdp5_crtc_state(crtc_state)->core_clk_rate : 0;
+		}
+		mdp5_core_clk_update(mdp5_kms);
+		mutex_unlock(&mdp5_kms->core_clk_lock);
+	}
 
 	global_state = mdp5_get_existing_global_state(mdp5_kms);
 
@@ -197,6 +256,60 @@ static void mdp5_complete_commit(struct msm_kms *kms, unsigned crtc_mask)
 
 	if (mdp5_kms->smp)
 		mdp5_smp_complete_commit(mdp5_kms->smp, &global_state->smp);
+
+	if (mdp5_kms->core_clk_max) {
+		int i;
+
+		/* the old planes are no longer scanned out */
+		mutex_lock(&mdp5_kms->core_clk_lock);
+		for (i = 0; i < MDP5_MAX_CRTCS; i++)
+			if (crtc_mask & BIT(i))
+				mdp5_kms->core_clk_hold[i] = 0;
+		mdp5_core_clk_update(mdp5_kms);
+		mutex_unlock(&mdp5_kms->core_clk_lock);
+	}
+}
+
+/*
+ * With an OPP table the core clock follows what the planes need. The rate set
+ * before (the board's base rate) stays the minimum. Without a table nothing
+ * changes: the clock is fixed at that rate.
+ */
+static int mdp5_core_clk_scaling_init(struct mdp5_kms *mdp5_kms,
+				      unsigned long base)
+{
+	struct device *dev = &mdp5_kms->pdev->dev;
+	unsigned long max_rate = ULONG_MAX;
+	struct dev_pm_opp *opp;
+	int ret;
+
+	mutex_init(&mdp5_kms->core_clk_lock);
+
+	if (!device_property_present(dev, "operating-points-v2"))
+		return 0;
+
+	ret = devm_pm_opp_set_clkname(dev, "core");
+	if (ret)
+		return ret;
+
+	ret = devm_pm_opp_of_add_table(dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "invalid OPP table\n");
+
+	opp = dev_pm_opp_find_freq_floor(dev, &max_rate);
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+	dev_pm_opp_put(opp);
+
+	mutex_lock(&mdp5_kms->core_clk_lock);
+	mdp5_kms->core_clk_base = base;
+	mdp5_kms->core_clk_max = max_rate;
+	mdp5_core_clk_update(mdp5_kms);
+	mutex_unlock(&mdp5_kms->core_clk_lock);
+
+	DRM_DEV_INFO(dev, "core clock scaling: %lu to %lu Hz\n", base, max_rate);
+
+	return 0;
 }
 
 static void mdp5_destroy(struct mdp5_kms *mdp5_kms);
@@ -904,7 +1017,7 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
 		pm_runtime_put_sync(&pdev->dev);
 	}
 
-	/* TODO: compute core clock rate at runtime */
+	/* the rate to start with, the minimum if the clock is scaled */
 	{
 		unsigned long max_clk = config->hw->max_clk;
 		u32 dt_max;
@@ -919,6 +1032,10 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
 			max_clk = dt_max;
 		}
 		clk_set_rate(mdp5_kms->core_clk, max_clk);
+
+		ret = mdp5_core_clk_scaling_init(mdp5_kms, max_clk);
+		if (ret)
+			goto fail;
 	}
 
 	/*
