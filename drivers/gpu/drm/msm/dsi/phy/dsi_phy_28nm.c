@@ -802,12 +802,27 @@ static void dsi_28nm_phy_regulator_ctrl(struct msm_dsi_phy *phy, bool enable)
  * the link runs exactly as on the vendor kernel.  The table is only used when
  * its turnaround bytes match what this driver programs anyway (ta_go 3,
  * ta_sure 0, ta_get 4, trig3 0), so a malformed property is ignored.
+ *
+ * The table holds counts of the bit clock, so it is right for one link rate
+ * only.  A board whose panel also runs at other rates names that rate in
+ * pantech,dsi-phy-timings-bitclk (Hz); at any other rate the counts are scaled
+ * with the rate, which keeps the times the vendor table gives on the wire
+ * (clk pre/post are counted in byte clocks and limited to their 6 bits).
  */
+static u32 dsi_28nm_phy_scale_count(u32 count, unsigned long rate, u32 ref_rate, u32 max)
+{
+	return min_t(u64, DIV_ROUND_CLOSEST_ULL((u64)count * rate, ref_rate), max);
+}
+
 static void dsi_28nm_phy_apply_fixed_timing(struct msm_dsi_phy *phy,
-					    struct msm_dsi_dphy_timing *timing)
+					    struct msm_dsi_dphy_timing *timing,
+					    struct msm_dsi_phy_clk_request *clk_req)
 {
 	struct device_node *np = phy->pdev->dev.of_node;
+	unsigned long rate = clk_req->bitclk_rate;
+	u32 ref_rate = 0;
 	u8 t[12], cp[2];
+	bool scale;
 
 	if (of_property_read_u8_array(np, "pantech,dsi-phy-timings", t, ARRAY_SIZE(t)))
 		return;
@@ -832,10 +847,33 @@ static void dsi_28nm_phy_apply_fixed_timing(struct msm_dsi_phy *phy,
 		timing->shared_timings.clk_pre_inc_by_2 = false;
 	}
 
+	/* within 0.5 % of the table's rate (clock rounding): the table as it is */
+	of_property_read_u32(np, "pantech,dsi-phy-timings-bitclk", &ref_rate);
+	scale = ref_rate && abs_diff(rate, (unsigned long)ref_rate) > ref_rate / 200;
+	if (scale) {
+		timing->clk_zero = dsi_28nm_phy_scale_count(timing->clk_zero, rate, ref_rate, 511);
+		timing->clk_trail = dsi_28nm_phy_scale_count(timing->clk_trail, rate, ref_rate, 255);
+		timing->clk_prepare = dsi_28nm_phy_scale_count(timing->clk_prepare, rate, ref_rate, 255);
+		timing->hs_exit = dsi_28nm_phy_scale_count(timing->hs_exit, rate, ref_rate, 255);
+		timing->hs_zero = dsi_28nm_phy_scale_count(timing->hs_zero, rate, ref_rate, 255);
+		timing->hs_prepare = dsi_28nm_phy_scale_count(timing->hs_prepare, rate, ref_rate, 255);
+		timing->hs_trail = dsi_28nm_phy_scale_count(timing->hs_trail, rate, ref_rate, 255);
+		timing->hs_rqst = dsi_28nm_phy_scale_count(timing->hs_rqst, rate, ref_rate, 255);
+		timing->shared_timings.clk_pre =
+			dsi_28nm_phy_scale_count(timing->shared_timings.clk_pre, rate, ref_rate, 63);
+		timing->shared_timings.clk_post =
+			dsi_28nm_phy_scale_count(timing->shared_timings.clk_post, rate, ref_rate, 63);
+	}
+
+	dev_dbg(&phy->pdev->dev,
+		"D-PHY timings at %lu bps (%s): clk zero %u trail %u prepare %u, hs exit %u zero %u prepare %u trail %u rqst %u, clk pre/post %u/%u\n",
+		rate, scale ? "scaled" : "table", timing->clk_zero, timing->clk_trail,
+		timing->clk_prepare, timing->hs_exit, timing->hs_zero, timing->hs_prepare,
+		timing->hs_trail, timing->hs_rqst, timing->shared_timings.clk_pre,
+		timing->shared_timings.clk_post);
 	dev_info_once(&phy->pdev->dev,
 		      "fixed D-PHY timings %*ph, clk pre/post %u/%u\n",
-		      (int)ARRAY_SIZE(t), t, timing->shared_timings.clk_pre,
-		      timing->shared_timings.clk_post);
+		      (int)ARRAY_SIZE(t), t, cp[0], cp[1]);
 }
 
 static int dsi_28nm_phy_enable(struct msm_dsi_phy *phy,
@@ -855,7 +893,7 @@ static int dsi_28nm_phy_enable(struct msm_dsi_phy *phy,
 		return -EINVAL;
 	}
 
-	dsi_28nm_phy_apply_fixed_timing(phy, timing);
+	dsi_28nm_phy_apply_fixed_timing(phy, timing, clk_req);
 
 	writel(0xff, base + REG_DSI_28nm_PHY_STRENGTH_0);
 

@@ -778,6 +778,12 @@
 	pantech,dsi-phy-timings = /bits/ 8 <0xb0 0x23 0x1b 0x00 0x94 0x93
 					    0x1e 0x25 0x15 0x03 0x04 0x00>;
 	pantech,dsi-clk-pre-post = /bits/ 8 <0x36 0x1e>;
+	/*
+	 * The link rate the table above belongs to: the stock 60 Hz mode,
+	 * 1240 x 1930 x 60 pixels/s x 24 bit / 4 lanes. At another rate the
+	 * PHY driver scales the counts so the times on the wire stay the same.
+	 */
+	pantech,dsi-phy-timings-bitclk = <861552000>;
 };
 
 /*

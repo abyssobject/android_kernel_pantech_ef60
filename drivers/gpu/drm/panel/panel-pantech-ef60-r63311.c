@@ -322,9 +322,41 @@ static const struct drm_display_mode ef60_mode = {
 	.height_mm = 110,
 };
 
+/*
+ * Refresh rates above the stock 60 Hz: the stock picture timing (blanking
+ * included) with a proportionally faster pixel clock, so the panel sees the
+ * same lines and porches and only the link rate changes. The stock mode stays
+ * the preferred one (boot, recovery, charger); a faster one is used only when
+ * user space asks for it. Rates up to max_hz are offered.
+ */
+static const unsigned int ef60_extra_hz[] = { 75 };
+
+static unsigned int ef60_max_hz = 60;
+module_param_named(max_hz, ef60_max_hz, uint, 0444);
+MODULE_PARM_DESC(max_hz, "highest refresh rate offered (stock: 60)");
+
 static int ef60_get_modes(struct drm_panel *panel, struct drm_connector *connector)
 {
-	return drm_connector_helper_get_modes_fixed(connector, &ef60_mode);
+	int n = drm_connector_helper_get_modes_fixed(connector, &ef60_mode);
+	unsigned int i;
+
+	if (n <= 0)
+		return n;
+	for (i = 0; i < ARRAY_SIZE(ef60_extra_hz); i++) {
+		struct drm_display_mode *mode;
+
+		if (ef60_extra_hz[i] > ef60_max_hz)
+			continue;
+		mode = drm_mode_duplicate(connector->dev, &ef60_mode);
+		if (!mode)
+			break;
+		mode->clock = mode->htotal * mode->vtotal * ef60_extra_hz[i] / 1000;
+		mode->type = DRM_MODE_TYPE_DRIVER;
+		drm_mode_set_name(mode);
+		drm_mode_probed_add(connector, mode);
+		n++;
+	}
+	return n;
 }
 
 static const struct drm_panel_funcs ef60_panel_funcs = {
