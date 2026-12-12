@@ -331,9 +331,9 @@ static const struct drm_display_mode ef60_mode = {
  */
 static const unsigned int ef60_extra_hz[] = { 75 };
 
-static unsigned int ef60_max_hz = 60;
+static unsigned int ef60_max_hz = 75;
 module_param_named(max_hz, ef60_max_hz, uint, 0444);
-MODULE_PARM_DESC(max_hz, "highest refresh rate offered (stock: 60)");
+MODULE_PARM_DESC(max_hz, "highest refresh rate offered (stock: 60, default 75)");
 
 static int ef60_get_modes(struct drm_panel *panel, struct drm_connector *connector)
 {
