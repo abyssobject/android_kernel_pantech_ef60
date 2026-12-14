@@ -4,7 +4,7 @@
 # Rebuild the prebuilt kernel of this directory (zImage + QCDT dt.img) from the kernel source
 # that this directory is part of.
 #   prebuilt/build-kernel.sh [output dir]      (default: out-ef60 in the kernel source)
-# VERSION names the source commit of the files here (tag ef60-aa4438cad). Needs an ARM
+# VERSION names the source commit of the files here (tag ef60-9acd47e50). Needs an ARM
 # cross compiler (arm-linux-gnueabihf-, e.g. Ubuntu gcc-arm-linux-gnueabihf), python3 and the
 # usual kernel build tools. The files are written next to this script; the boot image itself is
 # packed by the ROM build (device/pantech/msm8974-common/mkbootimg.mk), with the kernel command line from
