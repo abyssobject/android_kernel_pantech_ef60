@@ -2408,6 +2408,13 @@ static struct gdsc oxili_gdsc = {
 	.cxc_count = 1,
 	.pd = {
 		.name = "oxili",
+		/*
+		 * Not held on until sync_state, which comes when the last
+		 * consumer of this controller has probed: a GPU that went idle
+		 * before that had only its CX half (oxilicx) cut and did not
+		 * fetch from the ring any more when it was powered up again.
+		 */
+		.flags = GENPD_FLAG_NO_STAY_ON,
 	},
 	.pwrsts = PWRSTS_OFF_ON,
 };
