@@ -34,6 +34,7 @@
 #include <linux/cpufreq.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/device/driver.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -137,11 +138,10 @@ static bool cx_turbo;
 module_param(cx_turbo, bool, 0444);
 static unsigned int max_khz = 960000;
 module_param(max_khz, uint, 0444);
-static unsigned int start_ms = 12000;
-module_param(start_ms, uint, 0444);
 
 /* drivers/pmdomain/qcom/ef60_gx_vote.c */
 extern bool ef60_cx_nominal_voted;
+int ef60_cx_vote_bind(void);
 
 static const phys_addr_t hfpll_phys[NR_KRAIT] = {
 	0xf908a000, 0xf909a000, 0xf90aa000, 0xf90ba000,
@@ -760,7 +760,7 @@ static int __init ef60_krait_cpufreq_init(void)
 		pr_err("CPU rail voltage unknown, scaling refused\n");
 		return 0;
 	}
-	schedule_delayed_work(&ef60_register_work, msecs_to_jiffies(start_ms));
+	schedule_delayed_work(&ef60_register_work, 0);
 	return 0;
 }
 
@@ -828,9 +828,28 @@ static struct syscore ef60_syscore = {
 };
 
 /*
- * Registered late (start_ms) so that the CX corner vote of ef60_gx_vote is
- * already in place: the HFPLLs need CX at NORMAL above 998.4 MHz.
+ * What scaling depends on, in this order: the RPM power domains and the CPU
+ * thermal zones (all device probes done), then the CX corner vote, because the
+ * HFPLLs need CX at NORMAL above 998.4 MHz. Until then cpu0 runs at the
+ * 960 MHz and cpu1..3 at the 300 MHz the boot loader left; this was a fixed
+ * delay of 12 s before, which the first half of the Android boot ran through
+ * at those clocks. The RPM domains appear when its SMD channel opens, not at a
+ * fixed initcall: normally before this runs, otherwise try again, like a
+ * deferred probe. After DEPS_MAX_MS go on with what is there.
  */
+#define DEPS_RETRY_MS	100
+#define DEPS_MAX_MS	12000
+
+static bool ef60_deps_missing(void)
+{
+	struct thermal_zone_device *tz = thermal_zone_get_zone_by_name("cpu0-thermal");
+	int ret = ef60_cx_vote_bind();
+
+	if (ret && ret != -EAGAIN && ret != -EPROBE_DEFER)
+		pr_err("no CX corner vote: %d\n", ret);
+	return ret == -EAGAIN || ret == -EPROBE_DEFER || IS_ERR(tz);
+}
+
 static void ef60_register(struct work_struct *work)
 {
 	static const char * const tz_name[NR_KRAIT] = {
@@ -838,6 +857,19 @@ static void ef60_register(struct work_struct *work)
 	};
 	unsigned int cap = max_khz;
 	int i, n = 0, ret, tz = 0;
+	static unsigned int waited_ms;
+
+	wait_for_device_probe();
+	if (ef60_deps_missing()) {
+		if (waited_ms < DEPS_MAX_MS) {
+			waited_ms += DEPS_RETRY_MS;
+			schedule_delayed_work(&ef60_register_work,
+					      msecs_to_jiffies(DEPS_RETRY_MS));
+			return;
+		}
+		pr_err("RPM domain or CPU thermal zone still missing after %u ms\n",
+		       waited_ms);
+	}
 
 	if (cap > HFPLL_SVS_MAX_KHZ && !READ_ONCE(ef60_cx_nominal_voted)) {
 		pr_warn("max %u kHz capped to 960000 (no CX NORMAL vote)\n", cap);
