@@ -6,7 +6,12 @@
  * Copyright (c) 2014,2017 The Linux Foundation. All rights reserved.
  */
 
+#include <linux/of.h>
+
 #include "adreno_gpu.h"
+
+/* drivers/pmdomain/qcom/ef60_gx_vote.c */
+int ef60_gx_vote_bind(void);
 
 bool hang_debug = false;
 MODULE_PARM_DESC(hang_debug, "Dump registers when hang is detected (can be slow!)");
@@ -97,6 +102,16 @@ struct msm_gpu *adreno_load_gpu(struct drm_device *dev)
 		ret = gpu->funcs->ucode_load(gpu);
 		if (ret)
 			return NULL;
+	}
+
+	/*
+	 * ef60: the VDD_GFX corner vote has to be there before the first power
+	 * up and must not change while the GPU renders.
+	 */
+	if (IS_ENABLED(CONFIG_QCOM_RPMPD) && of_machine_is_compatible("pantech,ef60")) {
+		ret = ef60_gx_vote_bind();
+		if (ret)
+			DRM_DEV_ERROR(dev->dev, "no VDD_GFX corner vote: %d\n", ret);
 	}
 
 	/*

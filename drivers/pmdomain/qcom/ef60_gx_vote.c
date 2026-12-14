@@ -136,46 +136,63 @@ static struct platform_driver ef60_gx_vote_driver = {
 	},
 };
 /*
- * Optional automatic vote: ef60_gx_vote.auto_ms=N on the kernel command line
- * binds the node N ms after late_initcall. Changing the corner while the GPU
- * is rendering was followed by a GPU hang once, so the vote has to be in
- * place before the first GPU power up (SurfaceFlinger start, ~30 s), but
- * well after the display takeover (~3 s). 0 (default) = bind by hand only.
+ * Changing the corner while the GPU is rendering was followed by a GPU hang
+ * once, so the GFX vote has to be in place before the first GPU power up, but
+ * not before the display takeover. The GPU driver binds it right before that
+ * power up, see ef60_gx_vote_bind().
+ *
+ * ef60_gx_vote.auto_ms=N on the kernel command line additionally binds what is
+ * not bound yet N ms after late_initcall. 0 (default) = off.
  */
 static unsigned int auto_ms;
 module_param(auto_ms, uint, 0444);
 
 static bool ef60_gx_vote_registered;
 
-/*
- * Bind the CX node, called by ef60-krait-cpufreq before it registers. This
- * vote is for the Krait clocks only: it has nothing to do with the GPU or the
- * display, so it does not wait for auto_ms. Returns 0 when CX is held at
- * NORMAL or above. Must not be called before the RPM power domains are there
- * (the caller waits for the device probes).
- */
-int ef60_cx_vote_bind(void)
+static int ef60_vote_bind(const char *name)
 {
 	struct device_node *np;
 	struct platform_device *pdev;
-	int ret;
+	int ret = 0;
 
-	if (READ_ONCE(ef60_cx_nominal_voted))
-		return 0;
 	if (!READ_ONCE(ef60_gx_vote_registered))
 		return -EPROBE_DEFER;
-	np = of_find_node_by_name(NULL, "ef60-cx-vote");
+	np = of_find_node_by_name(NULL, name);
 	if (!np)
 		return -ENODEV;
 	pdev = of_find_device_by_node(np);
 	of_node_put(np);
 	if (!pdev)
 		return -ENODEV;
-	ret = device_driver_attach(&ef60_gx_vote_driver.driver, &pdev->dev);
+	if (!device_is_bound(&pdev->dev))
+		ret = device_driver_attach(&ef60_gx_vote_driver.driver, &pdev->dev);
 	put_device(&pdev->dev);
+	return ret;
+}
+
+/*
+ * Bind the CX node, called by ef60-krait-cpufreq before it registers. This
+ * vote is for the Krait clocks only: it has nothing to do with the GPU or the
+ * display. Returns 0 when CX is held at NORMAL or above. Must not be called
+ * before the RPM power domains are there (the caller waits for the device
+ * probes).
+ */
+int ef60_cx_vote_bind(void)
+{
+	int ret;
+
+	if (READ_ONCE(ef60_cx_nominal_voted))
+		return 0;
+	ret = ef60_vote_bind("ef60-cx-vote");
 	if (ret)
 		return ret;
 	return READ_ONCE(ef60_cx_nominal_voted) ? 0 : -EIO;
+}
+
+/* Bind the GFX node, called by the GPU driver before its first power up. */
+int ef60_gx_vote_bind(void)
+{
+	return ef60_vote_bind("ef60-gx-vote");
 }
 
 static void ef60_gx_vote_auto(struct work_struct *work)
@@ -188,7 +205,7 @@ static void ef60_gx_vote_auto(struct work_struct *work)
 		pdev = of_find_device_by_node(np);
 		if (!pdev)
 			continue;
-		if (device_is_bound(&pdev->dev)) {	/* the CX node, see ef60_cx_vote_bind() */
+		if (device_is_bound(&pdev->dev)) {	/* by its user, see ef60_vote_bind() */
 			put_device(&pdev->dev);
 			continue;
 		}
