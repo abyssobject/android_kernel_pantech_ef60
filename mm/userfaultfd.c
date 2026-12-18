@@ -1275,6 +1275,23 @@ static struct folio *check_ptes_for_batched_move(struct vm_area_struct *src_vma,
 }
 
 /*
+ * End of the page table that maps @addr, capped at @end. pmd_addr_end() cannot be used for
+ * that here: where the pmd level is folded (asm-generic/pgtable-nopmd.h - 32-bit ARM without
+ * LPAE, for one) it is defined as (end), its usual callers being bounded already by the
+ * pud/p4d/pgd *_addr_end() of an outer loop. move_pages() has no such outer loop, so the
+ * batched move below walked dst_pte/src_pte past the end of their page table: it overwrote
+ * the next page (Bad page state) or faulted on an unmapped HIGHPTE page (ART's GC moving
+ * its heap with UFFDIO_MOVE on Android 17 panicked the phone at boot). A PTE table always
+ * maps PMD_SIZE, folded or not.
+ */
+static unsigned long pte_table_addr_end(unsigned long addr, unsigned long end)
+{
+	unsigned long boundary = (addr + PMD_SIZE) & PMD_MASK;
+
+	return (boundary - 1 < end - 1) ? boundary : end;
+}
+
+/*
  * Moves src folios to dst in a batch as long as they are not large, and can
  * successfully take the lock via folio_trylock().
  */
@@ -1293,8 +1310,8 @@ static long move_present_ptes(struct mm_struct *mm,
 	unsigned long src_start = src_addr;
 	unsigned long src_end;
 
-	len = pmd_addr_end(dst_addr, dst_addr + len) - dst_addr;
-	src_end = pmd_addr_end(src_addr, src_addr + len);
+	len = pte_table_addr_end(dst_addr, dst_addr + len) - dst_addr;
+	src_end = pte_table_addr_end(src_addr, src_addr + len);
 	flush_cache_range(src_vma, src_addr, src_end);
 	double_pt_lock(dst_ptl, src_ptl);
 
