@@ -1,7 +1,6 @@
-source image: release/boot-cam-193.img
-image sha256: d5e0bbcdd75c6ec6d06a20d51b04961b2a90d58c05532643eb52a4ea0dfd89d3
-kernel source: this repository, branch ef60-l7-audio
+source image: built by prebuilt/build-kernel.sh (no release boot image)
+kernel source: this repository, branch rising-17
 rebuild: prebuilt/build-kernel.sh (same configuration and device tree)
-kernel commit: 1d71d34b0 (tag ef60-1d71d34b0)
-zImage sha256: fd0839c95bcd8ece59c4f75c5b178e7df5d596305c0271f0279af000c28f0bed
+kernel commit: b71a8d139
+zImage sha256: 70bbb0931648c61860b9b39dddee70c2ecea47c4503fed285e1f481a32f283f5
 dt.img sha256: 6332ea3897dc8f70e75e929b69ad3c51aa6db8cc24384d103f2cf3c6957cd026
