@@ -53,6 +53,9 @@ static int mdp5_hw_init(struct msm_kms *kms)
 	 * them for us.  OTOH, if we can always count on the bootloader
 	 * setting the golden registers, then perhaps we don't need to
 	 * care.
+	 *
+	 * Boards that describe them (qcom,mdp-settings / qcom,vbif-settings)
+	 * get them written on every power up, see mdp5_apply_settings().
 	 */
 
 	spin_lock_irqsave(&mdp5_kms->resource_lock, flags);
@@ -366,6 +369,102 @@ static int mdp5_disable(struct mdp5_kms *mdp5_kms)
 	return 0;
 }
 
+/*
+ * The vendor mdss driver writes board "golden" values (qcom,mdp-settings,
+ * qcom,vbif-settings) after every power up: the QoS remapper that maps the
+ * pipes' fetch priority to bus priority classes (0x2e0/0x2e4), the clock
+ * control of the pipes and the VBIF clock control. They are lost with the
+ * MDSS power domain and nothing else sets them: the bootloader leaves the
+ * reset values (remapper 0xe4/0xe4, identity). Measured on MSM8974 (ef60),
+ * same scene, 100 notification shade pulls over the app drawer each: 6 INTF
+ * underruns (black lines) with the reset values, 0 with the vendor values.
+ */
+static void mdp5_apply_settings(struct mdp5_kms *mdp5_kms)
+{
+	int i;
+
+	for (i = 0; i + 1 < mdp5_kms->mdp_settings_len; i += 2)
+		writel_relaxed(be32_to_cpu(mdp5_kms->mdp_settings[i + 1]),
+			       mdp5_kms->mmio + be32_to_cpu(mdp5_kms->mdp_settings[i]));
+
+	for (i = 0; mdp5_kms->vbif && i + 1 < mdp5_kms->vbif_settings_len; i += 2)
+		writel_relaxed(be32_to_cpu(mdp5_kms->vbif_settings[i + 1]),
+			       mdp5_kms->vbif + be32_to_cpu(mdp5_kms->vbif_settings[i]));
+
+	wmb();
+}
+
+static void mdp5_parse_settings(struct mdp5_kms *mdp5_kms)
+{
+	struct platform_device *pdev = mdp5_kms->pdev;
+	struct device_node *np = pdev->dev.of_node;
+	struct platform_device *mdss;
+	struct resource *mdp_res, *mdss_res, *vbif_res;
+	const __be32 *p;
+	u32 shift;
+	int len, i, n;
+
+	/* the settings are relative to the MDSS wrapper the MDP sits in */
+	if (!pdev->dev.parent || !dev_is_platform(pdev->dev.parent))
+		return;
+	mdss = to_platform_device(pdev->dev.parent);
+
+	mdp_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "mdp_phys");
+	mdss_res = platform_get_resource_byname(mdss, IORESOURCE_MEM, "mdss_phys");
+
+	p = of_get_property(np, "qcom,mdp-settings", &len);
+	n = p ? len / sizeof(u32) : 0;
+	if (n >= 2 && n % 2 == 0 && mdp_res && mdss_res &&
+	    mdp_res->start >= mdss_res->start) {
+		/* the offsets are from the MDSS base, mmio maps the MDP block */
+		shift = mdp_res->start - mdss_res->start;
+		for (i = 0; i < n; i += 2) {
+			u32 off = be32_to_cpu(p[i]);
+
+			if (off < shift || off - shift + 4 > resource_size(mdp_res)) {
+				DRM_DEV_ERROR(&pdev->dev,
+					      "qcom,mdp-settings offset %#x outside the MDP\n", off);
+				n = 0;
+				break;
+			}
+		}
+		if (n) {
+			__be32 *s = devm_kmalloc_array(&pdev->dev, n, sizeof(*s), GFP_KERNEL);
+
+			if (s) {
+				for (i = 0; i < n; i += 2) {
+					s[i] = cpu_to_be32(be32_to_cpu(p[i]) - shift);
+					s[i + 1] = p[i + 1];
+				}
+				mdp5_kms->mdp_settings = s;
+				mdp5_kms->mdp_settings_len = n;
+			}
+		}
+	}
+
+	p = of_get_property(np, "qcom,vbif-settings", &len);
+	n = p ? len / sizeof(u32) : 0;
+	vbif_res = platform_get_resource_byname(mdss, IORESOURCE_MEM, "vbif_phys");
+	if (n >= 2 && n % 2 == 0 && vbif_res) {
+		for (i = 0; i < n; i += 2)
+			if (be32_to_cpu(p[i]) + 4 > resource_size(vbif_res))
+				n = 0;
+		/* the MDSS node only describes the VBIF, nothing maps it */
+		if (n)
+			mdp5_kms->vbif = devm_ioremap(&pdev->dev, vbif_res->start,
+						      resource_size(vbif_res));
+		if (mdp5_kms->vbif) {
+			mdp5_kms->vbif_settings = p;
+			mdp5_kms->vbif_settings_len = n;
+		}
+	}
+
+	if (mdp5_kms->mdp_settings_len || mdp5_kms->vbif_settings_len)
+		DRM_DEV_INFO(&pdev->dev, "%d MDP and %d VBIF register settings\n",
+			     mdp5_kms->mdp_settings_len / 2,
+			     mdp5_kms->vbif_settings_len / 2);
+}
+
 static int mdp5_enable(struct mdp5_kms *mdp5_kms)
 {
 	DBG("");
@@ -378,6 +477,8 @@ static int mdp5_enable(struct mdp5_kms *mdp5_kms)
 	clk_prepare_enable(mdp5_kms->lut_clk);
 	clk_prepare_enable(mdp5_kms->tbu_clk);
 	clk_prepare_enable(mdp5_kms->tbu_rt_clk);
+
+	mdp5_apply_settings(mdp5_kms);
 
 	return 0;
 }
@@ -1152,6 +1253,8 @@ static int mdp5_dev_probe(struct platform_device *pdev)
 	mdp5_kms->mmio = msm_ioremap(pdev, "mdp_phys");
 	if (IS_ERR(mdp5_kms->mmio))
 		return PTR_ERR(mdp5_kms->mmio);
+
+	mdp5_parse_settings(mdp5_kms);
 
 	/* mandatory clocks: */
 	ret = get_clk(pdev, &mdp5_kms->axi_clk, "bus", true);

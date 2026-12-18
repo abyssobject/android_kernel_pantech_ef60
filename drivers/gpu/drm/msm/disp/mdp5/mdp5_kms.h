@@ -88,6 +88,17 @@ struct mdp5_kms {
 	u32 clk_factor_denom;
 
 	/*
+	 * Board "golden" register values written whenever the MDP is powered
+	 * up (qcom,mdp-settings / qcom,vbif-settings: <offset value> pairs,
+	 * offsets from the MDSS and the VBIF base, as in the vendor mdss).
+	 */
+	const __be32 *mdp_settings;
+	int mdp_settings_len;
+	const __be32 *vbif_settings;
+	int vbif_settings_len;
+	void __iomem *vbif;
+
+	/*
 	 * lock to protect access to global resources: ie., following register:
 	 *	- REG_MDP5_DISP_INTF_SEL
 	 */
