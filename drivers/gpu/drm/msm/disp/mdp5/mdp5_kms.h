@@ -72,6 +72,15 @@ struct mdp5_kms {
 	unsigned long core_clk_hold[MDP5_MAX_CRTCS];
 
 	/*
+	 * Most memory bandwidth (kB/s) the pipes of a CRTC may fetch at the
+	 * same time, for video mode and for command mode interfaces
+	 * (qcom,max-bandwidth-low-kbps / -high-kbps, as in the vendor mdss).
+	 * 0: not checked.
+	 */
+	u32 max_bw_low_kbps;
+	u32 max_bw_high_kbps;
+
+	/*
 	 * lock to protect access to global resources: ie., following register:
 	 *	- REG_MDP5_DISP_INTF_SEL
 	 */

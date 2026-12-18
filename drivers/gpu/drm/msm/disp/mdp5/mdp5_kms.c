@@ -1033,6 +1033,14 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
 		}
 		clk_set_rate(mdp5_kms->core_clk, max_clk);
 
+		of_property_read_u32(pdev->dev.of_node, "qcom,max-bandwidth-low-kbps",
+				     &mdp5_kms->max_bw_low_kbps);
+		of_property_read_u32(pdev->dev.of_node, "qcom,max-bandwidth-high-kbps",
+				     &mdp5_kms->max_bw_high_kbps);
+		if (mdp5_kms->max_bw_low_kbps || mdp5_kms->max_bw_high_kbps)
+			DRM_DEV_INFO(&pdev->dev, "fetch bandwidth limit %u kB/s video, %u kB/s command\n",
+				     mdp5_kms->max_bw_low_kbps, mdp5_kms->max_bw_high_kbps);
+
 		ret = mdp5_core_clk_scaling_init(mdp5_kms, max_clk);
 		if (ret)
 			goto fail;

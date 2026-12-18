@@ -721,6 +721,14 @@
 	 * and vote CX NOMINAL while the MDP is powered.
 	 */
 	qcom,max-clk-rate = <240000000>;
+
+	/*
+	 * Memory fetch limits of the stock msm8974-mdss.dtsi (kB/s): video
+	 * mode panels (ef60) and command mode panels. A plane configuration
+	 * above them underruns the interface (black frames).
+	 */
+	qcom,max-bandwidth-low-kbps = <2300000>;
+	qcom,max-bandwidth-high-kbps = <3000000>;
 	power-domains = <&rpmpd MSM8974_VDDCX>;
 	required-opps = <&rpmpd_opp_nom>;
 

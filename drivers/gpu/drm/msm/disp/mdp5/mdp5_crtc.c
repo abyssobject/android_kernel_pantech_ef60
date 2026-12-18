@@ -13,6 +13,7 @@
 #include <drm/drm_crtc.h>
 #include <drm/drm_flip_work.h>
 #include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
@@ -730,6 +731,71 @@ static unsigned long mdp5_plane_core_clk(const struct drm_display_mode *mode,
 		       mode->htotal);
 }
 
+/*
+ * Bytes one pipe fetches from memory per display line inside the plane:
+ * one source line of every colour plane of the format, and src_h / dst_h
+ * source lines when it scales down vertically.
+ */
+static u64 mdp5_plane_line_bytes(const struct drm_plane_state *pstate)
+{
+	const struct drm_format_info *info;
+	u32 src_w = drm_rect_width(&pstate->src) >> 16;
+	u32 src_h = drm_rect_height(&pstate->src);	/* 16.16 */
+	u32 dst_h = drm_rect_height(&pstate->dst);
+	u64 bytes = 0;
+	int i;
+
+	if (!pstate->fb || !dst_h)
+		return 0;
+	info = pstate->fb->format;
+
+	for (i = 0; i < info->num_planes; i++) {
+		u32 hsub = i ? info->hsub : 1;
+		u32 vsub = i ? info->vsub : 1;
+
+		bytes += div_u64((u64)DIV_ROUND_UP(src_w, hsub) * info->cpp[i],
+				 vsub);
+	}
+
+	if ((src_h >> 16) > dst_h)
+		bytes = div_u64(bytes * src_h, dst_h) >> 16;
+
+	return bytes;
+}
+
+/*
+ * Fetch bandwidth of the planes of a CRTC, in kB/s. Planes that share
+ * display lines are fetched at the same time: what counts is the band of
+ * lines where the most of them overlap (vendor mdss_mdp_perf_calc_ctl()
+ * overlap bandwidth). The sum over that band is the most at one time, and
+ * the step function of the overlap only rises at a plane's top line.
+ */
+static u64 mdp5_crtc_fetch_kbps(const struct drm_display_mode *mode,
+				struct plane_state *pstates, int cnt)
+{
+	u64 worst = 0;
+	int i, j;
+
+	if (!mode->htotal)
+		return 0;
+
+	for (i = 0; i < cnt; i++) {
+		int y = pstates[i].state->base.dst.y1;
+		u64 sum = 0;
+
+		for (j = 0; j < cnt; j++) {
+			const struct drm_plane_state *p = &pstates[j].state->base;
+
+			if (p->dst.y1 <= y && y < p->dst.y2)
+				sum += mdp5_plane_line_bytes(p);
+		}
+		worst = max(worst, sum);
+	}
+
+	/* bytes per line * lines per second (mode->clock kHz * 1000 / htotal) / 1000 */
+	return div_u64(worst * mode->clock, mode->htotal);
+}
+
 static int mdp5_crtc_atomic_check(struct drm_crtc *crtc,
 		struct drm_atomic_commit *state)
 {
@@ -793,6 +859,32 @@ static int mdp5_crtc_atomic_check(struct drm_crtc *crtc,
 				 crtc->name, mdp5_cstate->core_clk_rate,
 				 mdp5_kms->core_clk_max);
 		return -ERANGE;
+	}
+
+	/*
+	 * More than the memory bus delivers in time: the pipes run dry and
+	 * the interface underruns, the panel shows the underflow colour
+	 * (black) for that frame. On ef60 the notification shade pulled over
+	 * the launcher was such a frame: shade, launcher, status bar, task
+	 * bar and the wallpaper scaled down from 1964x3490 on one line band,
+	 * ~3.2 GB/s against the 2.3 GB/s the vendor kernel allows a video mode
+	 * panel on MSM8974, INTF1 underran 8-11 times per pull. Reject it, as
+	 * the vendor mdss_mdp_perf_bw_check() does (-E2BIG): the TEST_ONLY
+	 * commit fails and userspace composes some of the layers on the GPU.
+	 */
+	{
+		u32 limit = intf->mode == MDP5_INTF_DSI_MODE_COMMAND ?
+			mdp5_kms->max_bw_high_kbps : mdp5_kms->max_bw_low_kbps;
+		u64 kbps;
+
+		if (limit) {
+			kbps = mdp5_crtc_fetch_kbps(mode, pstates, cnt);
+			if (kbps > limit) {
+				DRM_DEBUG_ATOMIC("%s: fetch %llu kB/s, limit %u kB/s\n",
+						 crtc->name, kbps, limit);
+				return -E2BIG;
+			}
+		}
 	}
 
 	hw_cfg = mdp5_cfg_get_hw_config(mdp5_kms->cfg);
