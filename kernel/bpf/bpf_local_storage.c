@@ -66,6 +66,31 @@ static bool selem_linked_to_map(const struct bpf_local_storage_elem *selem)
 	return !hlist_unhashed(&selem->map_node);
 }
 
+/*
+ * kmalloc_nolock() gives up on every request when the slab allocator has no lockless freelist
+ * for the cache (no __CMPXCHG_DOUBLE: mm/slab.h defines system_has_freelist_aba() only with
+ * CONFIG_HAVE_ALIGNED_STRUCT_PAGE and a double-word cmpxchg). On such architectures - 32-bit
+ * ARM among them - no local storage could ever be created: bpf_sk_storage_get(...,
+ * BPF_SK_STORAGE_GET_F_CREATE) always returned NULL, and Android's netd boot self test
+ * (getsockopt SO_ANDROID_DROP_REASON -> EUNATCH) aborted on every boot.
+ *
+ * Elements and local_storage are freed with kfree()/kfree_rcu() (never kfree_nolock()), so a
+ * regular allocation is a valid replacement there: use an atomic one, as before local storage
+ * moved to kmalloc_nolock(), except in NMI context, the case kmalloc_nolock() exists for.
+ * Architectures with a lockless freelist are not affected.
+ */
+static void *local_storage_kzalloc(struct bpf_local_storage_map *smap, size_t size)
+{
+	void *ptr;
+
+	ptr = bpf_map_kmalloc_nolock(&smap->map, size, __GFP_ZERO, NUMA_NO_NODE);
+#ifndef CONFIG_HAVE_ALIGNED_STRUCT_PAGE
+	if (!ptr && !in_nmi())
+		ptr = bpf_map_kzalloc(&smap->map, size, GFP_ATOMIC | __GFP_NOWARN);
+#endif
+	return ptr;
+}
+
 struct bpf_local_storage_elem *
 bpf_selem_alloc(struct bpf_local_storage_map *smap, void *owner,
 		void *value, bool swap_uptrs)
@@ -75,8 +100,7 @@ bpf_selem_alloc(struct bpf_local_storage_map *smap, void *owner,
 	if (mem_charge(smap, owner, smap->elem_size))
 		return NULL;
 
-	selem = bpf_map_kmalloc_nolock(&smap->map, smap->elem_size,
-				       __GFP_ZERO, NUMA_NO_NODE);
+	selem = local_storage_kzalloc(smap, smap->elem_size);
 
 	if (selem) {
 		RCU_INIT_POINTER(SDATA(selem)->smap, smap);
@@ -510,8 +534,7 @@ int bpf_local_storage_alloc(void *owner,
 	if (err)
 		return err;
 
-	storage = bpf_map_kmalloc_nolock(&smap->map, sizeof(*storage),
-					 __GFP_ZERO, NUMA_NO_NODE);
+	storage = local_storage_kzalloc(smap, sizeof(*storage));
 	if (!storage) {
 		err = -ENOMEM;
 		goto uncharge;
