@@ -1586,8 +1586,51 @@ static const struct of_device_id msm8974_noc_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, msm8974_noc_of_match);
 
+/*
+ * QoS generators of the MMSS NoC masters, one block of 0x80 bytes per port:
+ * JPEG 0, MDP 1, GPU 2 and 3, video 4 and 5, VFE 6. Out of reset they are in
+ * fixed mode with priority 0: the NoC drops the priority a master puts on its
+ * requests. The vendor kernel puts all of them in bypass mode (msm8974-bus.dtsi
+ * qcom,mode = "Bypass", msm_bus_noc_mas_init()), where the master's own
+ * priority counts, such as the MDP's from its QoS remapper. The registers keep
+ * their value over suspend.
+ *
+ * icc-rpm.c cannot do this: its ports are 0x1000 apart, and it sets QoS only
+ * for nodes the RPM gets no bandwidth votes for.
+ */
+#define MNOC_QOS_MODE(port)	(0x3000 + 0x80 * (port) + 0xc)
+#define MNOC_QOS_MODE_MASK	0x3
+#define MNOC_QOS_MODE_BYPASS	0x2
+#define MNOC_QOS_PORTS		7
+
+static int msm8974_noc_probe(struct platform_device *pdev)
+{
+	void __iomem *base;
+	int ret, i;
+
+	/* turns the NoC's bus clock on, and leaves it on */
+	ret = qnoc_probe(pdev);
+	if (ret || of_device_get_match_data(&pdev->dev) != &msm8974_mnoc)
+		return ret;
+
+	base = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(base)) {
+		dev_warn(&pdev->dev, "no QoS setup: %pe\n", base);
+		return 0;
+	}
+
+	for (i = 0; i < MNOC_QOS_PORTS; i++) {
+		u32 val = readl_relaxed(base + MNOC_QOS_MODE(i));
+
+		val &= ~MNOC_QOS_MODE_MASK;
+		writel_relaxed(val | MNOC_QOS_MODE_BYPASS, base + MNOC_QOS_MODE(i));
+	}
+
+	return 0;
+}
+
 static struct platform_driver msm8974_noc_driver = {
-	.probe = qnoc_probe,
+	.probe = msm8974_noc_probe,
 	.remove = qnoc_remove,
 	.driver = {
 		.name = "qnoc-msm8974",
