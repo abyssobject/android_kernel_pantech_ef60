@@ -805,6 +805,96 @@ static u64 mdp5_crtc_fetch_kbps(const struct drm_display_mode *mode,
 	return div_u64(worst * mode->clock, mode->htotal);
 }
 
+/*
+ * Bytes a pipe of a video mode interface must have fetched before it outputs
+ * its first line, as the vendor mdss_mdp_perf_calc_pipe_prefill_video()
+ * counts them: outstanding transactions, the latency buffer (two source
+ * lines rounded up to SMP blocks), the YUV line buffer, the vertical scaler
+ * lines when scaling, the post-scaler pixels and, for a plane starting at
+ * the top, the ping-pong buffer. No BWC, tiled formats or FBC here.
+ */
+static u32 mdp5_plane_prefill_bytes(struct mdp5_kms *mdp5_kms,
+				    const struct drm_display_mode *mode,
+				    const struct drm_plane_state *pstate)
+{
+	const struct mdp5_cfg_hw *hw_cfg = mdp5_cfg_get_hw_config(mdp5_kms->cfg);
+	const typeof(mdp5_kms->prefill) *pf = &mdp5_kms->prefill;
+	u32 src_w = drm_rect_width(&pstate->src) >> 16;
+	u32 src_h = drm_rect_height(&pstate->src) >> 16;
+	u32 dst_w = drm_rect_width(&pstate->dst);
+	u32 dst_h = drm_rect_height(&pstate->dst);
+	u32 dst_y = pstate->dst.y1;
+	u32 xres = mode->hdisplay;
+	u32 mb = hw_cfg->smp.mmb_size;
+	const struct drm_format_info *info;
+	bool yuv, caf;
+	u32 bpp, bytes, lines, pp_lines, post;
+
+	if (!pstate->fb || !dst_w || !dst_h)
+		return 0;
+	info = pstate->fb->format;
+	yuv = info->is_yuv;
+	bpp = info->cpp[0];
+	/* CAF filter: YUV upscaling on MDP 1.2 and later */
+	caf = mdp5_cfg_get_hw_rev(mdp5_kms->cfg) >= 2 && yuv && src_h <= dst_h;
+
+	bytes = pf->ot_bytes;
+
+	/* latency buffer */
+	lines = mb ? ALIGN(src_w * bpp * 2, mb) : src_w * bpp * 2;
+	bytes += yuv ? lines * 2 : lines;
+
+	if (yuv)
+		bytes += pf->y_buf_bytes;
+
+	/* vertical scaler */
+	if (src_h != dst_h) {
+		if (yuv)
+			bytes += (caf ? pf->y_scaler_lines_caf :
+				  pf->y_scaler_lines_bilinear) * src_w * 2;
+		else
+			bytes += pf->y_scaler_lines_bilinear * src_w * bpp;
+	}
+
+	post = mult_frac(pf->post_scaler_pixels * bpp, src_h, dst_h);
+	bytes += mult_frac(post, src_w, dst_w);
+
+	/* ping-pong buffer */
+	if (xres) {
+		pp_lines = DIV_ROUND_UP(pf->pp_pixels, xres);
+		if (dst_y <= pp_lines)
+			bytes += (u32)div_u64((u64)(src_w * bpp * pf->pp_pixels / xres) *
+					      src_h, dst_h);
+	}
+
+	return bytes;
+}
+
+/*
+ * Prefill bandwidth of a video mode CRTC in kB/s (vendor
+ * __mdss_mdp_perf_calc_ctl_helper()): every pipe prefills within the
+ * vertical back porch and sync pulse, so the sum of their prefill bytes is
+ * fetched in that time, fps * vtotal / (vbp + vpw) times per second.
+ */
+static u64 mdp5_crtc_prefill_kbps(struct mdp5_kms *mdp5_kms,
+				  const struct drm_display_mode *mode,
+				  struct plane_state *pstates, int cnt)
+{
+	u32 vbp = mode->vtotal - mode->vsync_start;
+	u64 bytes = 0;
+	int i;
+
+	if (!mdp5_kms->prefill.ot_bytes || !vbp)
+		return 0;
+
+	for (i = 0; i < cnt; i++)
+		bytes += mdp5_plane_prefill_bytes(mdp5_kms, mode,
+						  &pstates[i].state->base);
+
+	return DIV_ROUND_UP_ULL(div_u64(bytes * drm_mode_vrefresh(mode) * mode->vtotal, vbp),
+				1000);
+}
+
 static int mdp5_crtc_atomic_check(struct drm_crtc *crtc,
 		struct drm_atomic_commit *state)
 {
@@ -884,13 +974,25 @@ static int mdp5_crtc_atomic_check(struct drm_crtc *crtc,
 	{
 		u32 limit = intf->mode == MDP5_INTF_DSI_MODE_COMMAND ?
 			mdp5_kms->max_bw_high_kbps : mdp5_kms->max_bw_low_kbps;
-		u64 kbps;
+		u64 kbps, prefill = 0;
 
 		if (limit) {
 			kbps = mdp5_crtc_fetch_kbps(mode, pstates, cnt);
-			if (kbps > limit) {
-				DRM_DEBUG_ATOMIC("%s: fetch %llu kB/s, limit %u kB/s\n",
-						 crtc->name, kbps, limit);
+			/*
+			 * The vendor check takes the larger of the overlap and
+			 * the prefill bandwidth. Without the prefill term a
+			 * wallpaper scaled down from 2025x3599 under a full
+			 * screen layer passed (2.26 GB/s overlap) although its
+			 * prefill needs 2.33 GB/s in the 6 line vertical
+			 * blanking of ef60: INTF1 underran in a few percent of
+			 * the shade pulls over the app drawer.
+			 */
+			if (intf->mode != MDP5_INTF_DSI_MODE_COMMAND)
+				prefill = mdp5_crtc_prefill_kbps(mdp5_kms, mode,
+								 pstates, cnt);
+			if (kbps > limit || prefill > limit) {
+				DRM_DEBUG_ATOMIC("%s: fetch %llu kB/s, prefill %llu kB/s, limit %u kB/s\n",
+						 crtc->name, kbps, prefill, limit);
 				return -E2BIG;
 			}
 		}

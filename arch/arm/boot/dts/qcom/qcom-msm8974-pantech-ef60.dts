@@ -731,13 +731,20 @@
 	qcom,max-bandwidth-high-kbps = <3000000>;
 	/* core clock 1.25 times the pipes' rate (stock msm8974-mdss.dtsi) */
 	qcom,mdss-clk-factor = <5 4>;
+	/* prefill buffers of the stock msm8974-mdss.dtsi (video mode prefill bandwidth) */
+	qcom,mdss-prefill-outstanding-buffer-bytes = <1024>;
+	qcom,mdss-prefill-y-buffer-bytes = <4096>;
+	qcom,mdss-prefill-scaler-buffer-lines-bilinear = <2>;
+	qcom,mdss-prefill-scaler-buffer-lines-caf = <4>;
+	qcom,mdss-prefill-post-scaler-buffer-pixels = <0>;
+	qcom,mdss-prefill-pingpong-buffer-pixels = <4096>;
 
 	/*
 	 * Golden registers of the stock msm8974-mdss.dtsi (qcom,mdp-settings,
 	 * offsets from the MDSS base) and msm8974-v2.dtsi (qcom,vbif-settings):
 	 * fetch QoS remapper, pipe clock control, VBIF clock. The bootloader
-	 * leaves the reset values; with them the notification shade over the
-	 * app drawer underran (black lines) in 6 of 100 pulls, 0 with these.
+	 * leaves the reset values. Same boots, shade pulled over the app
+	 * drawer: 11 underruns in 160 pulls with the reset values, 3 with these.
 	 */
 	qcom,mdp-settings = <0x02e0 0x000000e9>,
 			    <0x02e4 0x00000055>,

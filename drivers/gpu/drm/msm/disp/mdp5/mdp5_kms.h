@@ -88,6 +88,20 @@ struct mdp5_kms {
 	u32 clk_factor_denom;
 
 	/*
+	 * Bytes a video mode pipe must have fetched before its first line
+	 * (qcom,mdss-prefill-* of the vendor mdss); prefill_ot_bytes 0: the
+	 * prefill bandwidth is not checked.
+	 */
+	struct {
+		u32 ot_bytes;
+		u32 y_buf_bytes;
+		u32 y_scaler_lines_bilinear;
+		u32 y_scaler_lines_caf;
+		u32 post_scaler_pixels;
+		u32 pp_pixels;
+	} prefill;
+
+	/*
 	 * Board "golden" register values written whenever the MDP is powered
 	 * up (qcom,mdp-settings / qcom,vbif-settings: <offset value> pairs,
 	 * offsets from the MDSS and the VBIF base, as in the vendor mdss).

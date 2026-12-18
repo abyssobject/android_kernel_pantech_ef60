@@ -1150,6 +1150,29 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
 					     f[0], f[1]);
 			}
 		}
+		{
+			struct device_node *np = pdev->dev.of_node;
+
+			if (!of_property_read_u32(np, "qcom,mdss-prefill-outstanding-buffer-bytes",
+						  &mdp5_kms->prefill.ot_bytes)) {
+				of_property_read_u32(np, "qcom,mdss-prefill-y-buffer-bytes",
+						     &mdp5_kms->prefill.y_buf_bytes);
+				of_property_read_u32(np, "qcom,mdss-prefill-scaler-buffer-lines-bilinear",
+						     &mdp5_kms->prefill.y_scaler_lines_bilinear);
+				of_property_read_u32(np, "qcom,mdss-prefill-scaler-buffer-lines-caf",
+						     &mdp5_kms->prefill.y_scaler_lines_caf);
+				of_property_read_u32(np, "qcom,mdss-prefill-post-scaler-buffer-pixels",
+						     &mdp5_kms->prefill.post_scaler_pixels);
+				of_property_read_u32(np, "qcom,mdss-prefill-pingpong-buffer-pixels",
+						     &mdp5_kms->prefill.pp_pixels);
+				DRM_DEV_INFO(&pdev->dev, "prefill: ot %u, y buffer %u, scaler lines %u/%u, post scaler %u, pingpong %u\n",
+					     mdp5_kms->prefill.ot_bytes, mdp5_kms->prefill.y_buf_bytes,
+					     mdp5_kms->prefill.y_scaler_lines_bilinear,
+					     mdp5_kms->prefill.y_scaler_lines_caf,
+					     mdp5_kms->prefill.post_scaler_pixels,
+					     mdp5_kms->prefill.pp_pixels);
+			}
+		}
 		if (mdp5_kms->max_bw_low_kbps || mdp5_kms->max_bw_high_kbps)
 			DRM_DEV_INFO(&pdev->dev, "fetch bandwidth limit %u kB/s video, %u kB/s command\n",
 				     mdp5_kms->max_bw_low_kbps, mdp5_kms->max_bw_high_kbps);
