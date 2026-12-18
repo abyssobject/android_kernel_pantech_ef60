@@ -81,6 +81,13 @@ struct mdp5_kms {
 	u32 max_bw_high_kbps;
 
 	/*
+	 * Core clock margin over the rate the pipes need
+	 * (qcom,mdss-clk-factor = <numer denom>); 0: the built-in 5 %.
+	 */
+	u32 clk_factor_numer;
+	u32 clk_factor_denom;
+
+	/*
 	 * lock to protect access to global resources: ie., following register:
 	 *	- REG_MDP5_DISP_INTF_SEL
 	 */

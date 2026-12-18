@@ -703,11 +703,16 @@ static enum mdp_mixer_stage_id get_start_stage(struct drm_crtc *crtc,
  * The pipe does not reach the full clock rate. Measured on MSM8974 with a
  * 1080p NV12 plane scaled down at 240 MHz: 1080x1920@75 has no underruns up to
  * 96.8 % of it and underruns from 97.1 %; at 60 Hz 99.3 % is fine and 100.1 %
- * is not. The 5 % are the clk_inefficiency_factor most SoCs have in dpu1.
+ * is not. The 5 % are the clk_inefficiency_factor most SoCs have in dpu1, the
+ * default. That is the steady state only: a pipe that starts scanning out has
+ * to fill its latency buffer and the scaler lines in the vertical blanking
+ * (6 lines on ef60) first, and the vendor mdss runs the clock 1.25 times
+ * above the rate for that (qcom,mdss-clk-factor = <5 4>, which ef60 takes).
  */
 #define MDP5_CLK_INEFFICIENCY_PCT	105
 
-static unsigned long mdp5_plane_core_clk(const struct drm_display_mode *mode,
+static unsigned long mdp5_plane_core_clk(const struct mdp5_kms *mdp5_kms,
+					 const struct drm_display_mode *mode,
 					 const struct drm_plane_state *pstate)
 {
 	u32 src_h = drm_rect_height(&pstate->src);	/* 16.16 */
@@ -726,7 +731,11 @@ static unsigned long mdp5_plane_core_clk(const struct drm_display_mode *mode,
 	if ((src_h >> 16) > dst_h)
 		cycles = div_u64((u64)dst_w * src_h, dst_h) >> 16;
 
-	/* kHz * 1000 * PCT / 100 */
+	/* kHz * 1000 * numer / denom */
+	if (mdp5_kms->clk_factor_numer && mdp5_kms->clk_factor_denom)
+		return div_u64(cycles * mode->clock * 1000 * mdp5_kms->clk_factor_numer,
+			       (u64)mode->htotal * mdp5_kms->clk_factor_denom);
+
 	return div_u64(cycles * mode->clock * 10 * MDP5_CLK_INEFFICIENCY_PCT,
 		       mode->htotal);
 }
@@ -828,7 +837,7 @@ static int mdp5_crtc_atomic_check(struct drm_crtc *crtc,
 			continue;
 
 		mdp5_cstate->core_clk_rate = max(mdp5_cstate->core_clk_rate,
-						 mdp5_plane_core_clk(mode, pstate));
+						 mdp5_plane_core_clk(mdp5_kms, mode, pstate));
 
 		pstates[cnt].plane = plane;
 		pstates[cnt].state = to_mdp5_plane_state(pstate);
