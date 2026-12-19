@@ -73,6 +73,7 @@ obj-$(CONFIG_MISC_RP1)		+= rp1/
 obj-$(CONFIG_INTEL_SSEI)	+= issei/
 obj-$(CONFIG_UID_SYS_STATS)	+= uid_sys_stats.o
 obj-$(CONFIG_EF60_CAMID)	+= ef60_camid.o
+obj-$(CONFIG_EF60_BOOTGUARD)	+= ef60_bootguard.o
 obj-$(CONFIG_EF60_PWRON)	+= ef60_pwron.o
 obj-$(CONFIG_FPC1080)		+= fpc1080.o
 obj-$(CONFIG_NXP_PN547)		+= nxp-pn547.o

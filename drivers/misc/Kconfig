@@ -622,6 +622,16 @@ config EF60_CAMID
 	  vendor order on request and reads their chip id over CCI. Bring-up
 	  aid for the camera; nothing is powered at boot.
 
+config EF60_BOOTGUARD
+	bool "Pantech ef60: a boot that does not complete ends in recovery"
+	depends on MFD_SYSCON && OF
+	help
+	  Writes the recovery restart reason for the Pantech bootloader when
+	  the kernel starts. Userspace takes it back by writing 0 to
+	  /sys/module/ef60_bootguard/parameters/armed when the boot has
+	  completed; a system that does not (the ROM, recovery) is restarted
+	  into recovery after ef60_bootguard.timeout seconds (900).
+
 config EF60_PWRON
 	bool "Pantech ef60 stock power-on record and automatic power-on"
 	depends on QCOM_SMEM && POWER_SUPPLY && OF
