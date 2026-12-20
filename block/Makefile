@@ -39,3 +39,7 @@ obj-$(CONFIG_BLK_INLINE_ENCRYPTION)	+= blk-crypto.o blk-crypto-profile.o \
 					   blk-crypto-sysfs.o
 obj-$(CONFIG_BLK_INLINE_ENCRYPTION_FALLBACK)	+= blk-crypto-fallback.o
 obj-$(CONFIG_BLOCK_HOLDER_DEPRECATED)	+= holder.o
+
+# -O2 here in a kernel that is otherwise built with -Os
+ccflags-$(CONFIG_CC_OPTIMIZE_CORE_FOR_PERFORMANCE) += -O2
+subdir-ccflags-$(CONFIG_CC_OPTIMIZE_CORE_FOR_PERFORMANCE) += -O2

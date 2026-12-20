@@ -207,3 +207,7 @@ $(obj)/kheaders.md5: $(obj)/kheaders-srclist FORCE
 	$(call filechk,kheaders_md5sum)
 
 clean-files := kheaders.md5 kheaders-srclist kheaders-objlist
+
+# -O2 here in a kernel that is otherwise built with -Os
+ccflags-$(CONFIG_CC_OPTIMIZE_CORE_FOR_PERFORMANCE) += -O2
+subdir-ccflags-$(CONFIG_CC_OPTIMIZE_CORE_FOR_PERFORMANCE) += -O2

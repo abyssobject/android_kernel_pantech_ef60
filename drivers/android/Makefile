@@ -5,3 +5,7 @@ obj-$(CONFIG_ANDROID_BINDERFS)		+= binderfs.o
 obj-$(CONFIG_ANDROID_BINDER_IPC)	+= binder.o binder_alloc.o binder_netlink.o
 obj-$(CONFIG_ANDROID_BINDER_ALLOC_KUNIT_TEST)	+= tests/
 obj-$(CONFIG_ANDROID_BINDER_IPC_RUST)	+= binder/
+
+# -O2 here in a kernel that is otherwise built with -Os
+ccflags-$(CONFIG_CC_OPTIMIZE_CORE_FOR_PERFORMANCE) += -O2
+subdir-ccflags-$(CONFIG_CC_OPTIMIZE_CORE_FOR_PERFORMANCE) += -O2

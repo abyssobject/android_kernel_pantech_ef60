@@ -40,3 +40,7 @@ $(obj)/csumpartialcopy.o:	$(obj)/csumpartialcopygeneric.S
 $(obj)/csumpartialcopyuser.o:	$(obj)/csumpartialcopygeneric.S
 
 obj-$(CONFIG_FUNCTION_ERROR_INJECTION) += error-inject.o
+
+# -O2 here in a kernel that is otherwise built with -Os
+ccflags-$(CONFIG_CC_OPTIMIZE_CORE_FOR_PERFORMANCE) += -O2
+subdir-ccflags-$(CONFIG_CC_OPTIMIZE_CORE_FOR_PERFORMANCE) += -O2

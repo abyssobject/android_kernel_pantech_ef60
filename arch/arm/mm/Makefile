@@ -102,3 +102,7 @@ obj-$(CONFIG_CACHE_UNIPHIER)	+= cache-uniphier.o
 
 KASAN_SANITIZE_kasan_init.o	:= n
 obj-$(CONFIG_KASAN)		+= kasan_init.o
+
+# -O2 here in a kernel that is otherwise built with -Os
+ccflags-$(CONFIG_CC_OPTIMIZE_CORE_FOR_PERFORMANCE) += -O2
+subdir-ccflags-$(CONFIG_CC_OPTIMIZE_CORE_FOR_PERFORMANCE) += -O2

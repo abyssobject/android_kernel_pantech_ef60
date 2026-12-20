@@ -1674,6 +1674,17 @@ config CC_OPTIMIZE_FOR_SIZE
 
 endchoice
 
+config CC_OPTIMIZE_CORE_FOR_PERFORMANCE
+	bool "Compile the core kernel with -O2 in a kernel optimized for size"
+	depends on CC_OPTIMIZE_FOR_SIZE
+	help
+	  Compile mm, kernel, fs, lib, ipc, block, the architecture's mm,
+	  kernel and lib directories and binder with -O2 while the rest of
+	  the kernel stays at -Os.
+
+	  For a kernel that has to stay below a size limit of the boot
+	  loader and still spends most of its time in these directories.
+
 config HAVE_LD_DEAD_CODE_DATA_ELIMINATION
 	bool
 	help

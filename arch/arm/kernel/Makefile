@@ -104,3 +104,7 @@ obj-$(CONFIG_HAVE_ARM_SMCCC)	+= smccc-call.o
 obj-$(CONFIG_GENERIC_CPU_VULNERABILITIES) += spectre.o
 
 always-$(KBUILD_BUILTIN) := vmlinux.lds
+
+# -O2 here in a kernel that is otherwise built with -Os
+ccflags-$(CONFIG_CC_OPTIMIZE_CORE_FOR_PERFORMANCE) += -O2
+subdir-ccflags-$(CONFIG_CC_OPTIMIZE_CORE_FOR_PERFORMANCE) += -O2
