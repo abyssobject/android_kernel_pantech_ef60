@@ -856,8 +856,17 @@ int wcn36xx_smd_start_hw_scan(struct wcn36xx *wcn, struct ieee80211_vif *vif,
 	INIT_HAL_MSG((*msg_body), WCN36XX_HAL_START_SCAN_OFFLOAD_REQ);
 
 	msg_body->scan_type = WCN36XX_HAL_SCAN_TYPE_ACTIVE;
-	msg_body->min_ch_time = 30;
-	msg_body->max_ch_time = 100;
+	/* The firmware stays min_ch_time on a channel that the channel list
+	 * marks passive (WCN36XX_HAL_CHAN_INFO_FLAG_PASSIVE, set for NO_IR), and
+	 * 30 ms is less than a third of a beacon interval: a one-channel scan
+	 * took 56 ms and found a -33 dBm access point in 3 of 9 scans; with
+	 * the periodic scan running every 200 beacon intervals it was missed
+	 * for minutes. With 110 ms the scan takes 136 ms and found it in 9 of
+	 * 9. The other channels do not depend on this value (87 ms for one
+	 * channel and 2.49 s for 38 channels with either).
+	 */
+	msg_body->min_ch_time = 110;
+	msg_body->max_ch_time = 110;
 	msg_body->scan_hidden = 1;
 	memcpy(msg_body->mac, vif->addr, ETH_ALEN);
 	msg_body->bss_type = vif_priv->bss_type;
