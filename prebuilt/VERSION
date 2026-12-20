@@ -1,6 +1,6 @@
 source image: built by prebuilt/build-kernel.sh (no release boot image)
 kernel source: this repository, branch rising-17
 rebuild: prebuilt/build-kernel.sh (same configuration and device tree)
-kernel commit: 623590450
-zImage sha256: 7d44d85016a625185653bf41450481a4e32818a4f8c066e7f9472ffe10113a9f
+kernel commit: a904f108f
+zImage sha256: 961f4869d24ff0b56abf666348009b92c3fb79eb0595ea5c4f90cfba7c85146c
 dt.img sha256: 75b83b4274b02840a2a6f8a50022a2ea50d333fdf48e6ab0a32af48fa2c552a8
