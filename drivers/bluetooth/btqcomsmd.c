@@ -39,7 +39,17 @@ static int btqcomsmd_recv(struct hci_dev *hdev, unsigned int type,
 	hci_skb_pkt_type(skb) = type;
 	skb_put_data(skb, data, count);
 
-	return hci_recv_frame(hdev, skb);
+	/* The packet has been copied out of the channel, so it is consumed
+	 * whatever the core does with it: hci_recv_frame() frees the skb and
+	 * returns -ENXIO while the device is down. Passing that error on makes
+	 * the SMD core keep the packet at the head of the FIFO; a controller
+	 * that still reports (a scan left running by a host that died) then
+	 * fills the FIFO, blocks on it and no longer answers commands after
+	 * the device is opened again.
+	 */
+	hci_recv_frame(hdev, skb);
+
+	return 0;
 }
 
 static int btqcomsmd_acl_callback(struct rpmsg_device *rpdev, void *data,
