@@ -7937,6 +7937,14 @@ perf_sample_ustack_size(u16 stack_size, u16 header_size,
 	task_size  = min((u64) USHRT_MAX, perf_ustack_task_size(regs));
 	stack_size = min(stack_size, (u16) task_size);
 
+	/*
+	 * The requested size is a multiple of 8 (perf_copy_attr()), the rest
+	 * of the task size is not when the stack pointer is only 4-byte
+	 * aligned, as it may be on 32-bit ARM inside a function. The sample
+	 * size has to stay a multiple of 8 (perf_prepare_header()).
+	 */
+	stack_size = round_down(stack_size, sizeof(u64));
+
 	/* Current header size plus static size and dynamic size. */
 	header_size += 2 * sizeof(u64);
 
