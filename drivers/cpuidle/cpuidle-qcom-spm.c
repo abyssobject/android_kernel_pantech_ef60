@@ -16,6 +16,7 @@
 #include <linux/platform_device.h>
 #include <linux/cpuidle.h>
 #include <linux/cpu_pm.h>
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/percpu.h>
 #include <linux/suspend.h>
@@ -104,6 +105,8 @@ MODULE_PARM_DESC(offline_spc, "power collapse offline cores instead of WFI");
 
 static DEFINE_PER_CPU(struct spm_driver_data *, qcom_cpu_spm);
 static bool qcom_spm_in_deep;
+/* this offline core has taken the "pc" sequence of the current deep sleep */
+static DEFINE_PER_CPU(bool, qcom_spm_die_pc);
 
 /*
  * How far the L2 goes down in "deep" (the L2 SAW of MSM8974):
@@ -148,12 +151,43 @@ static void qcom_spm_die_wait(unsigned int cpu)
 	 */
 	if (READ_ONCE(qcom_spm_in_deep) && READ_ONCE(deep_l2) == 2 &&
 	    IS_ENABLED(CONFIG_QCOM_MPM)) {
+		WRITE_ONCE(per_cpu(qcom_spm_die_pc, cpu), true);
 		qcom_cpu_collapse(spm, PM_SLEEP_MODE_PC,
 				  QCOM_SCM_CPU_PWR_DOWN_L2_ON);
 		return;
 	}
 
 	qcom_cpu_spc(spm);
+}
+
+/*
+ * The L2 may only be switched off and the RPM told when every other core
+ * waits in its "pc" sequence. The cores the suspend takes offline do
+ * (qcom_spm_die_wait() sees qcom_spm_in_deep). A core that was offline
+ * before the suspend began still sits in the WFI it entered then: it is
+ * powered, and the phone reset at once when the last core went down with
+ * L2 off (2026-12-20: cpu1-3 offline through sysfs, then "mem": reset on the
+ * first or second entry in each of three runs; never in 27 entries with all
+ * cores online). Such a sleep takes the standalone collapse, L2 kept.
+ * Called with one core left and interrupts off; the cores that just went
+ * offline need a moment to reach their wait.
+ */
+static bool qcom_spm_others_in_pc(void)
+{
+	unsigned int cpu, me = smp_processor_id();
+	int tries;
+
+	for (tries = 0; tries < 200; tries++) {
+		bool all = true;
+
+		for_each_present_cpu(cpu)
+			if (cpu != me && !READ_ONCE(per_cpu(qcom_spm_die_pc, cpu)))
+				all = false;
+		if (all)
+			return true;
+		udelay(100);
+	}
+	return false;
 }
 
 /*
@@ -168,6 +202,10 @@ static void qcom_spm_die_wait(unsigned int cpu)
  */
 static int qcom_spm_suspend_begin(suspend_state_t state)
 {
+	unsigned int cpu;
+
+	for_each_possible_cpu(cpu)
+		WRITE_ONCE(per_cpu(qcom_spm_die_pc, cpu), false);
 	WRITE_ONCE(qcom_spm_in_deep, state == PM_SUSPEND_MEM);
 	return 0;
 }
@@ -194,6 +232,11 @@ static int qcom_spm_suspend_enter(suspend_state_t state)
 		unsigned int l2 = qcom_l2_spm ? READ_ONCE(deep_l2) : 0;
 		bool gdhs = l2 == 1;
 		bool rpm = l2 == 2 && IS_ENABLED(CONFIG_QCOM_MPM);
+
+		if (rpm && !qcom_spm_others_in_pc()) {
+			pr_info("qcom-spm: deep: a core is offline outside the pc sequence, L2 stays on\n");
+			rpm = false;
+		}
 
 		if (rpm) {
 			u64 wake = ~0ULL;

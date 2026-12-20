@@ -377,10 +377,13 @@ static int __maybe_unused qcom_wdt_suspend(struct device *dev)
 		return 0;
 
 	if (suspend_bite) {
+		/* the counter is narrow (31 s at 32768 Hz): more would wrap to less */
+		unsigned int bite = min(suspend_bite, wdt->wdd.max_timeout);
+
 		writel(0, wdt_addr(wdt, WDT_EN));
 		writel(1, wdt_addr(wdt, WDT_RST));
-		writel(suspend_bite * wdt->rate, wdt_addr(wdt, WDT_BARK_TIME));
-		writel(suspend_bite * wdt->rate, wdt_addr(wdt, WDT_BITE_TIME));
+		writel(bite * wdt->rate, wdt_addr(wdt, WDT_BARK_TIME));
+		writel(bite * wdt->rate, wdt_addr(wdt, WDT_BITE_TIME));
 		writel(QCOM_WDT_ENABLE, wdt_addr(wdt, WDT_EN));
 		return 0;
 	}

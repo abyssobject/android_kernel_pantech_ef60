@@ -92,13 +92,14 @@
 
 /*
  * GPU thermal control: there was none (the zones only had the 90 C "hot"
- * trip, which throttles nothing). Passive trip at 78 C on both GPU sensors:
+ * trip, which throttles nothing). Passive trip at 90 C on both GPU sensors:
  * they sit on the same die as the CPU sensors, so the same temperature as
- * the cpu zones of this board is used. In every record of this phone the
- * GPU sensors read 3-15 C under the CPU sensors, 75 C at most (map
- * application, CPUs at 78 C), so in normal use this does not act; it does
- * when the GPU side itself reaches the limit. (The vendor thermal-engine of
- * other phones with this SoC has 85 C for the GPU; not taken over.)
+ * the cpu zones of this board is used (the stock limit, see there). In every
+ * record of this phone the GPU sensors read 3-15 C under the CPU sensors,
+ * so in normal use this does not act; it does when the GPU side itself
+ * reaches the limit. (The stock thermal-engine has no GPU rule in one of
+ * its two tables for this SoC family and SS-GPU, tsens_tz_sensor10,
+ * set_point 100000 in the other.)
  * Checked on the phone with the trip lowered: 450 -> 200 MHz within 4 s,
  * back to 450 MHz 14 s after the trip was put back.
  */
@@ -107,7 +108,7 @@
 		gpu-top-thermal {
 			trips {
 				gpu1_passive: trip-passive {
-					temperature = <78000>;
+					temperature = <90000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
@@ -124,7 +125,7 @@
 		gpu-bottom-thermal {
 			trips {
 				gpu2_passive: trip-passive {
-					temperature = <78000>;
+					temperature = <90000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};

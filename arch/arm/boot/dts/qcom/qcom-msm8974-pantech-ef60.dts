@@ -26,12 +26,15 @@
  * so the hottest sensor decides, as the stock msm-thermal did
  * (qcom,freq-control-mask = <0xf>).
  *
- * Passive trip 78 C. This kernel limited the CPUs at 80 C (ef60-krait-cpufreq
- * poll, release at 70 C). Measured on the phone 2026-12-10, four busy threads
- * for 150 s: with the trip at 80 C the zones sat at 78-81 C (32 samples at or
- * above 80 C, the old poll had 3); with 78 C the peak is 79 C and no sample
- * reaches 80 C, at 3 % more work than the old poll, which stayed capped at
- * 1728 MHz with the CPUs at 71 C. The stock kernel started at 90 C;
+ * Passive trip 90 C, the stock limit: msm-thermal of the vendor kernel
+ * (qcom,limit-temp = <90>, hysteresis 10) and the rules built into the stock
+ * thermal-engine (SS-CPU0..3: tsens_tz_sensor5..8, set_point 90000).
+ * It was 78 C here until 2026-12-20, a number of this port, and that made
+ * the phone slow in plain use: the same loop of scrolling in Settings, the
+ * application drawer and the notification shade (5.5 minutes each, on the
+ * phone) had the CPUs capped to 1190-1958 MHz from the second minute on with
+ * 78 C (application list 27 -> 44-55 ms a frame, drawer 24 -> 35-37 ms) and
+ * never capped with 90 C (peak 84 C, 26-29 ms and 24 ms throughout).
  * msm8974.dtsi has 75 C here but no cooling map.
  */
 &cpu0 { #cooling-cells = <2>; };
@@ -39,10 +42,10 @@
 &cpu2 { #cooling-cells = <2>; };
 &cpu3 { #cooling-cells = <2>; };
 
-&cpu_alert0 { temperature = <78000>; };
-&cpu_alert1 { temperature = <78000>; };
-&cpu_alert2 { temperature = <78000>; };
-&cpu_alert3 { temperature = <78000>; };
+&cpu_alert0 { temperature = <90000>; };
+&cpu_alert1 { temperature = <90000>; };
+&cpu_alert2 { temperature = <90000>; };
+&cpu_alert3 { temperature = <90000>; };
 
 / {
 	thermal-zones {
@@ -93,11 +96,61 @@
 				};
 			};
 		};
+
+		/*
+		 * The other stock rule that limits the CPUs: SS-POPMEM, the
+		 * memory on top of the SoC, set_point 80000. The stock
+		 * thermal-engine has two sensor tables for this SoC family,
+		 * "pop_mem" is tsens_tz_sensor2 in one and tsens_tz_sensor3 in
+		 * the other; which one it took on this phone cannot be read
+		 * from the binary alone, so both sensors carry the rule. They
+		 * read within 2 C of each other and 12-16 C under the CPU
+		 * sensors (66 and 68 C with the CPUs at 80-84 C).
+		 */
+		modemtx-thermal {
+			trips {
+				popmem2_passive: trip-passive {
+					temperature = <80000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&popmem2_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		video-thermal {
+			trips {
+				popmem3_passive: trip-passive {
+					temperature = <80000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&popmem3_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
 	};
 };
 
 / {
-	model = "Pantech VEGA Secret UP (IM-A900)";
+	model ="Pantech VEGA Secret UP (IM-A900)";
 	compatible = "pantech,ef60", "qcom,msm8974";
 	chassis-type = "handset";
 
