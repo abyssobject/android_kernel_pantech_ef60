@@ -89,11 +89,16 @@ irqreturn_t mdp5_irq(struct msm_kms *kms)
 
 	VERB("status=%08x", status);
 
-	mdp_dispatch_irqs(mdp_kms, status);
-
+	/*
+	 * Account the vblank before the handlers run: the flip completion
+	 * handler sends its event with the count and time of the last vblank
+	 * the core knows about, which has to be this one and not the previous.
+	 */
 	drm_for_each_crtc(crtc, dev)
 		if (status & mdp5_crtc_vblank(crtc))
 			drm_crtc_handle_vblank(crtc);
+
+	mdp_dispatch_irqs(mdp_kms, status);
 
 	return IRQ_HANDLED;
 }

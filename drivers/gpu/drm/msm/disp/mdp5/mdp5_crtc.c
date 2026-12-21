@@ -33,6 +33,8 @@ struct mdp5_crtc {
 
 	/* if there is a pending flip, these will be non-null: */
 	struct drm_pending_vblank_event *event;
+	/* a vblank reference is held for the pending event */
+	bool event_vblank_ref;
 
 	/* Bits have been flushed at the last commit,
 	 * used to decide if a vsync has happened since last commit.
@@ -144,6 +146,7 @@ static void complete_flip(struct drm_crtc *crtc, struct drm_file *file)
 	struct mdp5_ctl *ctl = mdp5_cstate->ctl;
 	struct drm_device *dev = crtc->dev;
 	struct drm_pending_vblank_event *event;
+	bool vblank_ref = false;
 	unsigned long flags;
 
 	spin_lock_irqsave(&dev->event_lock, flags);
@@ -152,8 +155,13 @@ static void complete_flip(struct drm_crtc *crtc, struct drm_file *file)
 		mdp5_crtc->event = NULL;
 		DBG("%s: send event: %p", crtc->name, event);
 		drm_crtc_send_vblank_event(crtc, event);
+		vblank_ref = mdp5_crtc->event_vblank_ref;
+		mdp5_crtc->event_vblank_ref = false;
 	}
 	spin_unlock_irqrestore(&dev->event_lock, flags);
+
+	if (vblank_ref)
+		drm_crtc_vblank_put(crtc);
 
 	if (ctl && !crtc->state->enable) {
 		/* set STAGE_UNUSED for all layers */
@@ -1077,6 +1085,16 @@ static void mdp5_crtc_atomic_flush(struct drm_crtc *crtc,
 	DBG("%s: event: %p", crtc->name, crtc->state->event);
 
 	WARN_ON(mdp5_crtc->event);
+
+	/*
+	 * The event is sent from the vblank interrupt with the vblank count
+	 * and time kept by the DRM core, and the core only keeps them up to
+	 * date while vblank handling is enabled: hold a reference until the
+	 * event has been sent, so that it (and the out-fence of the commit)
+	 * carries the time of the vblank that completed the flip.
+	 */
+	if (crtc->state->event && mdp5_cstate->ctl)
+		mdp5_crtc->event_vblank_ref = drm_crtc_vblank_get(crtc) == 0;
 
 	spin_lock_irqsave(&dev->event_lock, flags);
 	mdp5_crtc->event = crtc->state->event;
