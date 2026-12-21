@@ -632,6 +632,15 @@ config EF60_BOOTGUARD
 	  completed; a system that does not (the ROM, recovery) is restarted
 	  into recovery after ef60_bootguard.timeout seconds (900).
 
+config EF60_PANIC_RECORD
+	bool "Pantech ef60: pstore record of a panic before the trace dump"
+	depends on ARCH_QCOM && PSTORE
+	default y
+	help
+	  Saves the kernel log to pstore when a panic starts, before
+	  ftrace_dump_on_oops fills the log with the trace buffers, so that
+	  the record holds the panic message and the backtrace.
+
 config EF60_PWRON
 	bool "Pantech ef60 stock power-on record and automatic power-on"
 	depends on QCOM_SMEM && POWER_SUPPLY && OF
