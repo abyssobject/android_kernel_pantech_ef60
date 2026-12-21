@@ -1091,13 +1091,22 @@ void msm_gem_describe_objects(struct list_head *list, struct seq_file *m)
  *   (GEM_NEW / dumb create). Buffers are created ahead of use (gralloc,
  *   BufferQueue::allocateBuffers on a background thread), so the cost moves
  *   out of the frame.
+ *   Only for scanout-capable objects (2, the default): minigbm creates every
+ *   gralloc buffer with MSM_BO_SCANOUT, Mesa creates its own objects without
+ *   it. Those are created by the thread that uses them, so backing them
+ *   early gains nothing, and some are never used at all: the depth/stencil
+ *   buffer of every HWUI window surface (8 MiB at 1080x1920) is created at
+ *   the first eglMakeCurrent and normally never reaches a submit. Backing it
+ *   cost 20-29 ms in syncFrameState of the first frame each time the
+ *   notification shade opened (2-4 ms without), and 8 MiB per surface.
  * ef60_gem_deferred_free: the final free runs from a work item instead of
  *   the thread that dropped the last reference.
  * Both are runtime switches (/sys/module/msm/parameters) for A/B checks.
  */
-static bool ef60_gem_prefault = true;
-module_param(ef60_gem_prefault, bool, 0644);
-MODULE_PARM_DESC(ef60_gem_prefault, "Allocate GEM pages at object creation");
+static int ef60_gem_prefault = 2;
+module_param(ef60_gem_prefault, int, 0644);
+MODULE_PARM_DESC(ef60_gem_prefault,
+		 "Allocate GEM pages at object creation: 0 never, 1 always, 2 scanout-capable objects only");
 
 static bool ef60_gem_deferred_free = true;
 module_param(ef60_gem_deferred_free, bool, 0644);
@@ -1264,7 +1273,8 @@ int msm_gem_new_handle(struct drm_device *dev, struct drm_file *file,
 	 * ef60_gem_prefault (see msm_gem_free_object()): back the object now.
 	 * On failure the pages are simply allocated on first use, as before.
 	 */
-	if (READ_ONCE(ef60_gem_prefault)) {
+	ret = READ_ONCE(ef60_gem_prefault);
+	if (ret == 1 || (ret == 2 && (flags & MSM_BO_SCANOUT))) {
 		struct page **pages;
 
 		msm_gem_lock(obj);
