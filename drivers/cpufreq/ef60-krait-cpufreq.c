@@ -315,10 +315,15 @@ static int ef60_cx_set(unsigned int level)
 	return 0;
 }
 
+/* lowest CX corner another clock asks for (MMSS AXI above its NOMINAL fmax) */
+static unsigned int cx_floor = CX_NORMAL;
+
 static unsigned int ef60_cx_need(unsigned int cpu_max_khz, unsigned int l2_khz)
 {
-	return cpu_max_khz > HFPLL_NORMAL_MAX_KHZ || l2_khz > L2_NORMAL_MAX_KHZ ?
-	       CX_SUPER_TURBO : CX_NORMAL;
+	unsigned int need = cpu_max_khz > HFPLL_NORMAL_MAX_KHZ || l2_khz > L2_NORMAL_MAX_KHZ ?
+			    CX_SUPER_TURBO : CX_NORMAL;
+
+	return max(need, cx_floor);
 }
 
 /*
@@ -344,6 +349,30 @@ static void ef60_l2_update(void)
 	/* drop the CX corner again once neither the L2 nor a CPU needs it */
 	if (cx_level != ef60_cx_need(top, l2_cur_khz) && cx_level > CX_NORMAL)
 		ef60_cx_set(ef60_cx_need(top, l2_cur_khz));
+}
+
+/* hold CX at @level or above (4 = NORMAL, 6 = SUPER_TURBO); mdp5_kms.c, may sleep */
+int ef60_cx_floor(unsigned int level);
+int ef60_cx_floor(unsigned int level)
+{
+	unsigned int top = 0;
+	int i, ret;
+
+	if (level < CX_NORMAL || level > CX_SUPER_TURBO)
+		return -EINVAL;
+	mutex_lock(&ef60_rail_lock);
+	if (level > CX_NORMAL && !cx_turbo_ok) {
+		mutex_unlock(&ef60_rail_lock);
+		return -EPERM;
+	}
+	cx_floor = level;
+	for (i = 0; i < NR_KRAIT; i++)
+		top = max(top, cur_khz[i]);
+	ret = ef60_cx_set(ef60_cx_need(top, l2_cur_khz));
+	if (ret)
+		cx_floor = CX_NORMAL;
+	mutex_unlock(&ef60_rail_lock);
+	return ret;
 }
 
 /* rail voltage as the PMIC reports it, 0 if it cannot be read */

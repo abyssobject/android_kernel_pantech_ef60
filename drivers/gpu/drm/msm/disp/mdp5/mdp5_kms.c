@@ -23,6 +23,96 @@
 #include "msm_mmu.h"
 #include "mdp5_kms.h"
 
+/*
+ * ef60: MMSS AXI level for the GPU. The vendor kernel scales axi_clk_src with
+ * the bus requests: 291.75 MHz for the MDP alone (fmax at CX NOMINAL) and
+ * 466.8 MHz (fmax at CX HIGH = RPM corner SUPER_TURBO, msm8974_v2_clock_override())
+ * once the GPU asks for its nominal or turbo bandwidth (msm8974-v2.dtsi: 4912000
+ * and 7464000 kB/s over the 16 byte wide NoC), which its 320 and 450 MHz power
+ * levels do. Mainline left the clock at the MDP's rate. Notification shade
+ * trace, same boot, 291.75 -> 466.8 -> 291.75 MHz, median GPU time per job:
+ * SurfaceFlinger 4.63 -> 4.16 -> 4.66 ms, SystemUI 7.45 -> 6.96 -> 7.40 ms.
+ */
+#define EF60_AXI_TURBO_HZ	466800000
+#define EF60_AXI_GPU_MIN_HZ	320000000
+#define EF60_AXI_OFF_DELAY_MS	200
+
+int ef60_cx_floor(unsigned int level);	/* drivers/cpufreq/ef60-krait-cpufreq.c */
+void ef60_gpu_bus_level(unsigned long gpu_hz);
+
+static struct mdp5_kms *ef60_axi_kms;
+static unsigned long ef60_axi_base_hz;
+static DEFINE_MUTEX(ef60_axi_lock);
+static bool ef60_axi_turbo, ef60_axi_want, ef60_axi_clk_off = true;
+
+/* called with ef60_axi_lock held and the MDP clocks on */
+static void ef60_axi_set(bool turbo)
+{
+	struct mdp5_kms *kms = ef60_axi_kms;
+	int ret;
+
+	if (turbo == ef60_axi_turbo)
+		return;
+	if (turbo) {
+		/* voltage before frequency */
+		ret = ef60_cx_floor(6);
+		if (!ret) {
+			ret = clk_set_rate(kms->axi_clk, EF60_AXI_TURBO_HZ);
+			if (ret)
+				ef60_cx_floor(4);
+		}
+		if (ret) {
+			dev_err_ratelimited(&kms->pdev->dev, "axi turbo: %d\n", ret);
+			return;
+		}
+	} else {
+		ret = clk_set_rate(kms->axi_clk, ef60_axi_base_hz);
+		if (ret) {
+			dev_err_ratelimited(&kms->pdev->dev, "axi base rate: %d\n", ret);
+			return;
+		}
+		ef60_cx_floor(4);
+	}
+	ef60_axi_turbo = turbo;
+}
+
+static void ef60_axi_work_fn(struct work_struct *work)
+{
+	mutex_lock(&ef60_axi_lock);
+	if (ef60_axi_kms && !ef60_axi_clk_off)
+		ef60_axi_set(ef60_axi_want);
+	mutex_unlock(&ef60_axi_lock);
+}
+static DECLARE_DELAYED_WORK(ef60_axi_work, ef60_axi_work_fn);
+
+/* msm_gpu_devfreq: the GPU clock is about to run at @gpu_hz */
+void ef60_gpu_bus_level(unsigned long gpu_hz)
+{
+	bool want = gpu_hz >= EF60_AXI_GPU_MIN_HZ;
+
+	if (!READ_ONCE(ef60_axi_kms))
+		return;
+	WRITE_ONCE(ef60_axi_want, want);
+	mod_delayed_work(system_wq, &ef60_axi_work,
+			 want ? 0 : msecs_to_jiffies(EF60_AXI_OFF_DELAY_MS));
+}
+
+/* the MDP clocks go off / came back on: the bus is at its base rate while off */
+static void ef60_axi_clocks(struct mdp5_kms *kms, bool on)
+{
+	if (kms != ef60_axi_kms)
+		return;
+	mutex_lock(&ef60_axi_lock);
+	if (on) {
+		ef60_axi_clk_off = false;
+		ef60_axi_set(ef60_axi_want);
+	} else {
+		ef60_axi_set(false);
+		ef60_axi_clk_off = true;
+	}
+	mutex_unlock(&ef60_axi_lock);
+}
+
 static int mdp5_hw_init(struct msm_kms *kms)
 {
 	struct mdp5_kms *mdp5_kms = to_mdp5_kms(to_mdp_kms(kms));
@@ -359,6 +449,9 @@ static int mdp5_disable(struct mdp5_kms *mdp5_kms)
 	mdp5_kms->enable_count--;
 	WARN_ON(mdp5_kms->enable_count < 0);
 
+	if (!mdp5_kms->enable_count)
+		ef60_axi_clocks(mdp5_kms, false);
+
 	clk_disable_unprepare(mdp5_kms->tbu_rt_clk);
 	clk_disable_unprepare(mdp5_kms->tbu_clk);
 	clk_disable_unprepare(mdp5_kms->ahb_clk);
@@ -477,6 +570,9 @@ static int mdp5_enable(struct mdp5_kms *mdp5_kms)
 	clk_prepare_enable(mdp5_kms->lut_clk);
 	clk_prepare_enable(mdp5_kms->tbu_clk);
 	clk_prepare_enable(mdp5_kms->tbu_rt_clk);
+
+	if (mdp5_kms->enable_count == 1)
+		ef60_axi_clocks(mdp5_kms, true);
 
 	mdp5_apply_settings(mdp5_kms);
 
@@ -720,6 +816,7 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev);
  * address/format. Used to tell "MDP stopped" from "MDP scans wrong pixels".
  */
 static struct mdp5_kms *ef60_dbg_kms;
+
 static struct delayed_work ef60_dbg_work;
 static unsigned int ef60_dbg_ticks;
 
@@ -1113,6 +1210,14 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
 					     "bus clock set to %u Hz with clocks on (ret %d, bootloader rate %lu, now %lu)\n",
 					     axi_rate, r, before,
 					     clk_get_rate(mdp5_kms->axi_clk));
+				if (!r && axi_rate < EF60_AXI_TURBO_HZ &&
+				    of_machine_is_compatible("pantech,ef60")) {
+					mutex_lock(&ef60_axi_lock);
+					ef60_axi_base_hz = axi_rate;
+					ef60_axi_clk_off = false;
+					ef60_axi_kms = mdp5_kms;
+					mutex_unlock(&ef60_axi_lock);
+				}
 			}
 		}
 		pm_runtime_put_sync(&pdev->dev);

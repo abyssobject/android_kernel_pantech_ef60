@@ -16,6 +16,12 @@
  * Power Management:
  */
 
+#ifdef CONFIG_DRM_MSM_MDP5
+void ef60_gpu_bus_level(unsigned long gpu_hz);
+#else
+static inline void ef60_gpu_bus_level(unsigned long gpu_hz) {}
+#endif
+
 static int msm_devfreq_target(struct device *dev, unsigned long *freq,
 		u32 flags)
 {
@@ -50,6 +56,9 @@ static int msm_devfreq_target(struct device *dev, unsigned long *freq,
 	} else {
 		dev_pm_opp_set_rate(dev, *freq);
 	}
+
+	/* ef60: the MMSS AXI level follows the GPU power level (mdp5_kms.c) */
+	ef60_gpu_bus_level(*freq);
 
 	dev_pm_opp_put(opp);
 
@@ -368,6 +377,14 @@ static void msm_devfreq_idle_work(struct kthread_work *work)
 
 	df->idle_time = ktime_get();
 	df->idle_freq = idle_freq;
+
+	/*
+	 * ef60: without the clamp the clock keeps its rate while idle and
+	 * target() is not called; the bus level is dropped here and comes
+	 * back with the target() call of msm_devfreq_active().
+	 */
+	if (!priv->gpu_clamp_to_idle)
+		ef60_gpu_bus_level(0);
 
 	mutex_unlock(&df->devfreq->lock);
 }
