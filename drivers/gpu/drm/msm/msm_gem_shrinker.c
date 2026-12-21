@@ -36,6 +36,9 @@ msm_gem_shrinker_count(struct shrinker *shrinker, struct shrink_control *sc)
 	struct msm_drm_private *priv = shrinker->private_data;
 	unsigned count = priv->lru.dontneed.count;
 
+	/* ef60: backing stores kept for reuse, see ef60_gem_pool in msm_gem.c */
+	count += msm_gem_pool_count();
+
 	if (can_swap())
 		count += priv->lru.willneed.count;
 
@@ -171,6 +174,17 @@ msm_gem_shrinker_scan(struct shrinker *shrinker, struct shrink_control *sc)
 	long nr = sc->nr_to_scan;
 	unsigned long freed = 0;
 	unsigned long remaining = 0;
+	unsigned long pooled, taken;
+
+	/*
+	 * ef60: memory that no object owns goes first. It is counted in
+	 * 'remaining' so that the scan is not reported as exhausted while the
+	 * pool still holds pages.
+	 */
+	pooled = msm_gem_pool_shrink(nr, &taken);
+	nr -= taken;
+	freed += pooled;
+	remaining += msm_gem_pool_count();
 
 	for (unsigned i = 0; (nr > 0) && (i < ARRAY_SIZE(stages)); i++) {
 		if (!stages[i].cond)
@@ -194,7 +208,10 @@ msm_gem_shrinker_scan(struct shrinker *shrinker, struct shrink_control *sc)
 				     stages[3].freed);
 	}
 
-	return (freed > 0 && remaining > 0) ? freed : SHRINK_STOP;
+	if (taken && !freed)
+		return 0;	/* accepted by the pool, nothing freed yet */
+
+	return (freed > 0 && (remaining > 0 || pooled > 0)) ? freed : SHRINK_STOP;
 }
 
 #ifdef CONFIG_DEBUG_FS

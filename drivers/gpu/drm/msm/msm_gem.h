@@ -306,6 +306,8 @@ int msm_gem_cpu_fini(struct drm_gem_object *obj);
 int msm_gem_new_handle(struct drm_device *dev, struct drm_file *file,
 		size_t size, uint32_t flags, uint32_t *handle, char *name);
 void msm_gem_flush_deferred_free(void);
+unsigned long msm_gem_pool_count(void);
+unsigned long msm_gem_pool_shrink(unsigned long nr, unsigned long *taken);
 struct drm_gem_object *msm_gem_new(struct drm_device *dev,
 		size_t size, uint32_t flags, struct drm_gem_object *r_obj);
 void *msm_gem_kernel_new(struct drm_device *dev, size_t size, uint32_t flags,

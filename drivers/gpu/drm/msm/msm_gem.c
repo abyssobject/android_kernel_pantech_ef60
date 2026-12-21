@@ -5,6 +5,7 @@
  */
 
 #include <linux/dma-map-ops.h>
+#include <linux/highmem.h>
 #include <linux/vmalloc.h>
 #include <linux/spinlock.h>
 #include <linux/shmem_fs.h>
@@ -1112,6 +1113,350 @@ static bool ef60_gem_deferred_free = true;
 module_param(ef60_gem_deferred_free, bool, 0644);
 MODULE_PARM_DESC(ef60_gem_deferred_free, "Free GEM objects from a work item");
 
+/*
+ * ef60_gem_pool: reuse of the backing store of freed objects.
+ *
+ * Deferring the allocation does not remove it: an object that is used still
+ * pays ~10 us per page on its first pin (shmem page cache insertion, page
+ * allocation and clearing, LRU and memcg accounting, cache maintenance), 15 to
+ * 20 ms for a full-screen render target. HWUI drops unused render targets
+ * after 1 s in system processes and Mesa caches freed objects for 1 s, so the
+ * notification shade allocates a new 6 MiB layer each time it is closed, in
+ * the first frame of the transition.
+ *
+ * The backing store of a freed object (its shmem file with every page
+ * present, the page array and the sg table, still DMA-mapped for
+ * write-combined objects) is kept here instead of being torn down, and handed
+ * to the next object created with the same size and cache mode. The pages are
+ * cleared before the entry becomes visible to msm_gem_new(), in the context
+ * that frees the object (the work item, with ef60_gem_deferred_free), so a
+ * new object never exposes old contents and creation costs no per-page work.
+ *
+ * The memory stays what it was while the object lived: pinned shmem pages,
+ * charged to the memory cgroup that first allocated them. It is given back
+ * when the pool grows past ef60_gem_pool_mb, when an entry has not been
+ * reused for ef60_gem_pool_age_ms, and from the driver's shrinker before any
+ * live object is purged or evicted.
+ */
+static unsigned int ef60_gem_pool_mb = 64;
+module_param(ef60_gem_pool_mb, uint, 0644);
+MODULE_PARM_DESC(ef60_gem_pool_mb,
+		 "Upper bound of the pool of reusable GEM backing stores, in MiB (0 disables it)");
+
+static unsigned int ef60_gem_pool_min_kb = 1024;
+module_param(ef60_gem_pool_min_kb, uint, 0644);
+MODULE_PARM_DESC(ef60_gem_pool_min_kb, "Smallest object kept in the pool, in KiB");
+
+static unsigned int ef60_gem_pool_age_ms = 30000;
+module_param(ef60_gem_pool_age_ms, uint, 0644);
+MODULE_PARM_DESC(ef60_gem_pool_age_ms,
+		 "Pool entries not reused for this long are freed (0: only under memory pressure)");
+
+static bool ef60_gem_pool_verify;
+module_param(ef60_gem_pool_verify, bool, 0644);
+MODULE_PARM_DESC(ef60_gem_pool_verify,
+		 "Check that a reused backing store reads as zero from memory (testing)");
+
+struct ef60_gem_backing {
+	struct list_head node;
+	struct device *dev;
+	struct file *filp;
+	struct page **pages;
+	struct sg_table *sgt;
+	size_t size;
+	bool wc;
+	unsigned long stamp;
+};
+
+static DEFINE_SPINLOCK(ef60_gem_pool_lock);
+static LIST_HEAD(ef60_gem_pool_list);	/* most recently freed first */
+static unsigned long ef60_gem_pool_pages;
+module_param_named(ef60_gem_pool_cur_pages, ef60_gem_pool_pages, ulong, 0444);
+
+/* Counters for /sys/module/msm/parameters, read without the lock. */
+static unsigned long ef60_gem_pool_hits, ef60_gem_pool_misses, ef60_gem_pool_puts;
+static unsigned long ef60_gem_pool_trimmed, ef60_gem_pool_aged, ef60_gem_pool_shrunk;
+static unsigned long ef60_gem_pool_dirty;
+module_param_named(ef60_gem_pool_stat_hits, ef60_gem_pool_hits, ulong, 0444);
+module_param_named(ef60_gem_pool_stat_misses, ef60_gem_pool_misses, ulong, 0444);
+module_param_named(ef60_gem_pool_stat_puts, ef60_gem_pool_puts, ulong, 0444);
+module_param_named(ef60_gem_pool_stat_trimmed, ef60_gem_pool_trimmed, ulong, 0444);
+module_param_named(ef60_gem_pool_stat_aged, ef60_gem_pool_aged, ulong, 0444);
+module_param_named(ef60_gem_pool_stat_shrunk, ef60_gem_pool_shrunk, ulong, 0444);
+module_param_named(ef60_gem_pool_stat_dirty, ef60_gem_pool_dirty, ulong, 0444);
+
+static void ef60_gem_pool_age_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(ef60_gem_pool_age_work, ef60_gem_pool_age_fn);
+
+/* Give the memory of an entry (already off the list) back to the system. */
+static void ef60_gem_backing_free(struct ef60_gem_backing *b)
+{
+	/* drm_gem_put_pages() only looks at the file and the size. */
+	struct drm_gem_object tmp = { .filp = b->filp, .size = b->size };
+
+	if (b->wc)
+		dma_unmap_sgtable(b->dev, b->sgt, DMA_BIDIRECTIONAL, 0);
+	sg_free_table(b->sgt);
+	kfree(b->sgt);
+
+	drm_gem_put_pages(&tmp, b->pages, false, false);
+
+	/* As in msm_gem_purge(): free the pages now, not at the final fput. */
+	shmem_truncate_range(file_inode(b->filp), 0, (loff_t)-1);
+	fput(b->filp);
+	kfree(b);
+}
+
+static void ef60_gem_backing_free_list(struct list_head *list)
+{
+	struct ef60_gem_backing *b, *tmp;
+
+	list_for_each_entry_safe(b, tmp, list, node) {
+		list_del(&b->node);
+		ef60_gem_backing_free(b);
+	}
+}
+
+/*
+ * Take entries off the cold end of the pool while @more says so.
+ * Call with ef60_gem_pool_lock held.
+ */
+static unsigned long ef60_gem_pool_cut(struct list_head *out,
+				       bool (*more)(struct ef60_gem_backing *b,
+						    unsigned long arg,
+						    unsigned long cut),
+				       unsigned long arg)
+{
+	struct ef60_gem_backing *b, *tmp;
+	unsigned long cut = 0;
+
+	list_for_each_entry_safe_reverse(b, tmp, &ef60_gem_pool_list, node) {
+		if (!more(b, arg, cut))
+			break;
+		list_move_tail(&b->node, out);
+		ef60_gem_pool_pages -= b->size >> PAGE_SHIFT;
+		cut += b->size >> PAGE_SHIFT;
+	}
+
+	return cut;
+}
+
+static bool ef60_gem_pool_over(struct ef60_gem_backing *b, unsigned long limit,
+			       unsigned long cut)
+{
+	return ef60_gem_pool_pages > limit;
+}
+
+static bool ef60_gem_pool_wanted(struct ef60_gem_backing *b, unsigned long nr,
+				 unsigned long cut)
+{
+	return cut + (b->size >> PAGE_SHIFT) <= nr;
+}
+
+static bool ef60_gem_pool_old(struct ef60_gem_backing *b, unsigned long age,
+			      unsigned long cut)
+{
+	return time_after_eq(jiffies, b->stamp + age);
+}
+
+static unsigned long ef60_gem_pool_limit(void)
+{
+	return (unsigned long)READ_ONCE(ef60_gem_pool_mb) << (20 - PAGE_SHIFT);
+}
+
+unsigned long msm_gem_pool_count(void)
+{
+	return READ_ONCE(ef60_gem_pool_pages);
+}
+
+/*
+ * Shrinker: the pool answers for up to @nr pages of the scan request, coldest
+ * entry first; *@taken is the part of the request it accepted.
+ *
+ * An entry is a whole buffer, usually far larger than one scan batch (128
+ * pages). Freeing one per batch would empty the pool 16 times faster than the
+ * reclaim code asked for, on background reclaim alone, so the requests are
+ * added up and an entry is freed once they amount to its size.
+ */
+static unsigned long ef60_gem_pool_debt;
+
+unsigned long msm_gem_pool_shrink(unsigned long nr, unsigned long *taken)
+{
+	LIST_HEAD(out);
+	unsigned long cut;
+
+	spin_lock(&ef60_gem_pool_lock);
+	*taken = min(nr, ef60_gem_pool_pages);
+	ef60_gem_pool_debt += *taken;
+	cut = ef60_gem_pool_cut(&out, ef60_gem_pool_wanted, ef60_gem_pool_debt);
+	ef60_gem_pool_debt -= cut;
+	if (list_empty(&ef60_gem_pool_list))
+		ef60_gem_pool_debt = 0;
+	ef60_gem_pool_shrunk += cut;
+	spin_unlock(&ef60_gem_pool_lock);
+
+	ef60_gem_backing_free_list(&out);
+
+	return cut;
+}
+
+static void ef60_gem_pool_age_fn(struct work_struct *work)
+{
+	unsigned long age = msecs_to_jiffies(READ_ONCE(ef60_gem_pool_age_ms));
+	unsigned long limit = ef60_gem_pool_limit();
+	LIST_HEAD(out);
+	bool again;
+
+	spin_lock(&ef60_gem_pool_lock);
+	/* The pool was switched off or made smaller at run time. */
+	ef60_gem_pool_trimmed += ef60_gem_pool_cut(&out, ef60_gem_pool_over, limit);
+	if (age)
+		ef60_gem_pool_aged += ef60_gem_pool_cut(&out, ef60_gem_pool_old, age);
+	again = age && !list_empty(&ef60_gem_pool_list);
+	spin_unlock(&ef60_gem_pool_lock);
+
+	ef60_gem_backing_free_list(&out);
+
+	if (again)
+		schedule_delayed_work(&ef60_gem_pool_age_work,
+				      max(age / 4, (unsigned long)HZ / 4));
+}
+
+/*
+ * Keep the backing store of an object that is being freed. On success the
+ * object no longer owns pages, sg table or shmem file.
+ */
+static bool ef60_gem_pool_put(struct drm_gem_object *obj)
+{
+	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+	struct device *dev = obj->dev->dev;
+	unsigned long limit = ef60_gem_pool_limit();
+	size_t i, npages = obj->size >> PAGE_SHIFT;
+	struct ef60_gem_backing *b;
+	LIST_HEAD(out);
+
+	if (!limit) {
+		/* Switched off at run time: let go of what is still held. */
+		if (READ_ONCE(ef60_gem_pool_pages))
+			mod_delayed_work(system_wq, &ef60_gem_pool_age_work, 0);
+		return false;
+	}
+
+	if (npages > limit ||
+	    obj->size < ((size_t)READ_ONCE(ef60_gem_pool_min_kb) << 10))
+		return false;
+
+	if (!msm_obj->pages || !msm_obj->sgt || !obj->filp)
+		return false;
+
+	b = kmalloc(sizeof(*b), GFP_KERNEL);
+	if (!b)
+		return false;
+
+	b->dev = dev;
+	b->filp = obj->filp;
+	b->pages = msm_obj->pages;
+	b->sgt = msm_obj->sgt;
+	b->size = obj->size;
+	b->wc = !!(msm_obj->flags & MSM_BO_WC);
+
+	/*
+	 * Clear the old contents. A write-combined object was written behind
+	 * the CPU cache, so drop whatever the cache holds for these pages
+	 * first and write the zeroes back to memory afterwards: the next
+	 * owner and the GPU read memory, not the cache.
+	 */
+	if (b->wc)
+		dma_sync_sgtable_for_cpu(dev, b->sgt, DMA_BIDIRECTIONAL);
+	for (i = 0; i < npages; i++) {
+		clear_highpage(b->pages[i]);
+		if (!(i & 255))
+			cond_resched();
+	}
+	if (b->wc)
+		dma_sync_sgtable_for_device(dev, b->sgt, DMA_BIDIRECTIONAL);
+
+	msm_obj->pages = NULL;
+	msm_obj->sgt = NULL;
+	obj->filp = NULL;
+	update_device_mem(obj->dev->dev_private, -obj->size);
+
+	spin_lock(&ef60_gem_pool_lock);
+	b->stamp = jiffies;
+	list_add(&b->node, &ef60_gem_pool_list);
+	ef60_gem_pool_pages += npages;
+	ef60_gem_pool_puts++;
+	ef60_gem_pool_trimmed += ef60_gem_pool_cut(&out, ef60_gem_pool_over, limit);
+	spin_unlock(&ef60_gem_pool_lock);
+
+	ef60_gem_backing_free_list(&out);
+
+	if (READ_ONCE(ef60_gem_pool_age_ms))
+		schedule_delayed_work(&ef60_gem_pool_age_work,
+				      msecs_to_jiffies(READ_ONCE(ef60_gem_pool_age_ms)));
+
+	return true;
+}
+
+/* ef60_gem_pool_verify: read the pages back from memory, not from the cache. */
+static void ef60_gem_backing_verify(struct ef60_gem_backing *b)
+{
+	size_t i, npages = b->size >> PAGE_SHIFT;
+	bool dirty = false;
+
+	if (b->wc)
+		dma_sync_sgtable_for_cpu(b->dev, b->sgt, DMA_BIDIRECTIONAL);
+
+	for (i = 0; i < npages; i++) {
+		void *p = kmap_local_page(b->pages[i]);
+
+		if (memchr_inv(p, 0, PAGE_SIZE)) {
+			dirty = true;
+			clear_page(p);
+		}
+		kunmap_local(p);
+	}
+
+	if (dirty) {
+		ef60_gem_pool_dirty++;
+		WARN_ONCE(1, "msm: reused GEM backing store was not zeroed\n");
+		if (b->wc)
+			dma_sync_sgtable_for_device(b->dev, b->sgt,
+						    DMA_BIDIRECTIONAL);
+	}
+}
+
+static struct ef60_gem_backing *ef60_gem_pool_get(struct drm_device *dev,
+						  size_t size, uint32_t flags)
+{
+	struct ef60_gem_backing *b, *found = NULL;
+	bool wc = !!(flags & MSM_BO_WC);
+
+	if (!READ_ONCE(ef60_gem_pool_mb) ||
+	    size < ((size_t)READ_ONCE(ef60_gem_pool_min_kb) << 10))
+		return NULL;
+
+	spin_lock(&ef60_gem_pool_lock);
+	list_for_each_entry(b, &ef60_gem_pool_list, node) {
+		if (b->size == size && b->wc == wc && b->dev == dev->dev) {
+			list_del(&b->node);
+			ef60_gem_pool_pages -= size >> PAGE_SHIFT;
+			found = b;
+			break;
+		}
+	}
+	if (found)
+		ef60_gem_pool_hits++;
+	else
+		ef60_gem_pool_misses++;
+	spin_unlock(&ef60_gem_pool_lock);
+
+	if (found && READ_ONCE(ef60_gem_pool_verify))
+		ef60_gem_backing_verify(found);
+
+	return found;
+}
+
 static void msm_gem_free_work_fn(struct work_struct *work);
 static LLIST_HEAD(msm_gem_free_list);
 static DECLARE_WORK(msm_gem_free_work, msm_gem_free_work_fn);
@@ -1147,7 +1492,16 @@ static void msm_gem_free_work_fn(struct work_struct *work)
 /* Wait until every object queued for freeing is gone (driver teardown). */
 void msm_gem_flush_deferred_free(void)
 {
+	LIST_HEAD(out);
+
 	flush_work(&msm_gem_free_work);
+
+	/* Nothing frees objects any more: empty the pool as well. */
+	cancel_delayed_work_sync(&ef60_gem_pool_age_work);
+	spin_lock(&ef60_gem_pool_lock);
+	ef60_gem_pool_cut(&out, ef60_gem_pool_over, 0);
+	spin_unlock(&ef60_gem_pool_lock);
+	ef60_gem_backing_free_list(&out);
 }
 
 static void __msm_gem_free_object(struct drm_gem_object *obj)
@@ -1209,7 +1563,8 @@ static void __msm_gem_free_object(struct drm_gem_object *obj)
 			drm_prime_gem_destroy(obj, msm_obj->sgt);
 	} else {
 		msm_gem_vunmap(obj);
-		put_pages(obj);
+		if (!ef60_gem_pool_put(obj))
+			put_pages(obj);
 	}
 
 	/*
@@ -1385,6 +1740,7 @@ msm_gem_new(struct drm_device *dev, size_t size, uint32_t flags,
 	    struct drm_gem_object *r_obj)
 {
 	struct drm_gem_object *obj = NULL;
+	struct ef60_gem_backing *backing;
 	int ret;
 
 	size = PAGE_ALIGN(size);
@@ -1402,6 +1758,33 @@ msm_gem_new(struct drm_device *dev, size_t size, uint32_t flags,
 	if (flags & MSM_BO_NO_SHARE) {
 		drm_gem_object_get(r_obj);
 		obj->resv = r_obj->resv;
+	}
+
+	backing = ef60_gem_pool_get(dev, size, flags);
+	if (backing) {
+		struct msm_gem_object *msm_obj = to_msm_bo(obj);
+
+		/*
+		 * Same as drm_gem_object_init(), with the shmem file of the
+		 * pool entry, set up below when it was first created.
+		 */
+		drm_gem_private_object_init(dev, obj, size);
+		obj->filp = backing->filp;
+		msm_obj->pages = backing->pages;
+		msm_obj->sgt = backing->sgt;
+		kfree(backing);
+		update_device_mem(dev->dev_private, size);
+
+		ret = msm_gem_init_bookkeeping(obj);
+		if (ret)
+			goto fail;
+
+		/* Backed from the start: off the unbacked LRU. */
+		msm_gem_lock(obj);
+		update_lru(obj);
+		msm_gem_unlock(obj);
+
+		return obj;
 	}
 
 	ret = drm_gem_object_init(dev, obj, size);
