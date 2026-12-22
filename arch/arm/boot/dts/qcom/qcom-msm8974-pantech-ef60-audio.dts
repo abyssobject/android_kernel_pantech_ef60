@@ -77,8 +77,18 @@
 				 */
 				clocks = <&pm8941_clkdiv 1>;
 				clock-names = "mclk";
-				pinctrl-0 = <&cdc_mclk_default>, <&cdc_int_default>;
+				pinctrl-0 = <&cdc_mclk_default>, <&cdc_int_default>,
+					    <&piezo_amp_default>;
 				pinctrl-names = "default";
+
+				/*
+				 * Enable of the amplifier between the line outputs
+				 * and the piezo speaker of the sound case (vendor
+				 * wcd9320.c, msm8974_vega_Piezo_spk_amp_onoff():
+				 * GPIO 68 "Piezo_amp", high while a lineout PA is
+				 * on).
+				 */
+				pantech,lineout-amp-gpios = <&tlmm 68 GPIO_ACTIVE_HIGH>;
 				slim-ifc-dev = <&taiko_ifd>;
 				#sound-dai-cells = <1>;
 
@@ -233,9 +243,47 @@
 		drive-strength = <2>;
 		bias-disable;
 	};
+
+	/*
+	 * Vendor msm8974_vega_Piezo_spk_amp_init(): GPIO_CFG(68, 0,
+	 * GPIO_CFG_OUTPUT, GPIO_CFG_NO_PULL, GPIO_CFG_2MA).
+	 */
+	piezo_amp_default: piezo-amp-default-state {
+		pins = "gpio68";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	/*
+	 * Vendor gpio_switch.c init_gpios(): GPIO_CFG(gpio, 0, GPIO_CFG_INPUT,
+	 * GPIO_CFG_PULL_UP, GPIO_CFG_2MA).
+	 */
+	sound_case_detect_default: sound-case-detect-default-state {
+		pins = "gpio65";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
 };
 
 / {
+	/*
+	 * Sound case (back cover with a piezo speaker) detection. Vendor DT,
+	 * gpio_switch node: sub_smart_cover2_detection { label =
+	 * "sub_smart_cover2_detection"; gpios = <65>; flag = <0>; event_mode =
+	 * <1> (uevent); debounce_time = <10>; }.
+	 */
+	sound-case-detect {
+		compatible = "pantech,ef60-gpio-switch";
+		label = "sub_smart_cover2_detection";
+		gpios = <&tlmm 65 GPIO_ACTIVE_HIGH>;
+		pantech,flag = <0>;
+		debounce-interval = <10>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&sound_case_detect_default>;
+	};
+
 	sound {
 		compatible = "qcom,apq8096-sndcard";
 		model = "ef60";

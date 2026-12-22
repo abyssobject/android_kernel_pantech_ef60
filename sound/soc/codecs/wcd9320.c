@@ -229,6 +229,8 @@ struct wcd9320 {
 	struct regmap *regmap;
 	struct regmap *if_regmap;
 	struct gpio_desc *reset_gpio;
+	/* external amplifier behind the line outputs, see wcd9320_codec_enable_lineout() */
+	struct gpio_desc *lineout_amp_gpio;
 	struct clk *mclk;
 	struct snd_soc_component *component;
 	struct mutex lock;	/* serialises the device-up handling */
@@ -2543,15 +2545,21 @@ static const u16 wcd9320_lineout_gain_reg[] = {
 /*
  * taiko_codec_enable_lineout().
  *
- * TODO: on the EF60S/EF61K/EF62L boards the vendor code also drives TLMM
- * GPIO 68 ("Piezo_amp") high after the lineout PA is up and low before it
- * goes down (msm8974_vega_Piezo_spk_amp_onoff()). That external amplifier
- * belongs in the machine driver / device tree and is not handled here.
+ * On the EF60S/EF61K/EF62L boards the vendor code also drives TLMM GPIO 68
+ * ("Piezo_amp") from here, msm8974_vega_Piezo_spk_amp_onoff(): high after
+ * the lineout PA is up and its CnP time has passed, low before the PA goes
+ * down. It is the enable of the amplifier that feeds the piezo speaker of
+ * the "sound case" back cover from the line outputs. The vendor code does
+ * that for every lineout PA and does not count users, so neither does this.
+ * The GPIO is optional ("pantech,lineout-amp-gpios"); the vendor code puts
+ * it low when the codec registers are initialised, which is what requesting
+ * it as GPIOD_OUT_LOW at probe does.
  */
 static int wcd9320_codec_enable_lineout(struct snd_soc_dapm_widget *w,
 					struct snd_kcontrol *kc, int event)
 {
 	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+	struct wcd9320 *wcd = snd_soc_component_get_drvdata(comp);
 	unsigned int gain_reg;
 
 	if (w->shift >= ARRAY_SIZE(wcd9320_lineout_gain_reg))
@@ -2567,8 +2575,10 @@ static int wcd9320_codec_enable_lineout(struct snd_soc_dapm_widget *w,
 				 WCD9320_CLSH_EVENT_POST_PA);
 		/* wait for CnP time after PA enable */
 		usleep_range(5000, 5100);
+		gpiod_set_value_cansleep(wcd->lineout_amp_gpio, 1);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
+		gpiod_set_value_cansleep(wcd->lineout_amp_gpio, 0);
 		wcd9320_clsh_fsm(comp, WCD9320_CLSH_STATE_LO, false,
 				 WCD9320_CLSH_EVENT_POST_PA);
 		snd_soc_component_update_bits(comp, gain_reg, 0x40, 0x00);
@@ -4742,6 +4752,12 @@ static int wcd9320_slim_probe(struct slim_device *slim)
 	wcd->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(wcd->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(wcd->reset_gpio), "no reset GPIO\n");
+
+	wcd->lineout_amp_gpio = devm_gpiod_get_optional(dev, "pantech,lineout-amp",
+							GPIOD_OUT_LOW);
+	if (IS_ERR(wcd->lineout_amp_gpio))
+		return dev_err_probe(dev, PTR_ERR(wcd->lineout_amp_gpio),
+				     "lineout amplifier GPIO\n");
 
 	wcd->mclk = devm_clk_get_optional(dev, "mclk");
 	if (IS_ERR(wcd->mclk))

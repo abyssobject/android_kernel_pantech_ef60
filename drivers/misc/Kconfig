@@ -652,4 +652,14 @@ config EF60_PWRON
 	  restarts into Android once the battery is above 5 %, as the stock
 	  kernel did.
 
+config EF60_GPIO_SWITCH
+	bool "Pantech ef60 back cover detection switch"
+	depends on GPIOLIB && OF
+	help
+	  The uevent mode of the vendor "gpio_switch" driver with the user
+	  space interface of the Android switch class it used: the detection
+	  line of the sound case (the back cover with a piezo speaker) of the
+	  Pantech IM-A900 (ef60) as /sys/class/switch/<label>/state and a
+	  change uevent with SWITCH_STATE=ON|OFF.
+
 endmenu
