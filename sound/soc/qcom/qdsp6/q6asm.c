@@ -525,6 +525,13 @@ int q6asm_map_memory_regions(unsigned int dir, struct audio_client *ac,
 		}
 	}
 	ac->port[dir].num_periods = periods;
+	/*
+	 * A new ring starts at its first buffer. The audio client outlives a
+	 * close and reopen of the stream (every prepare, so every recovery from
+	 * an underrun), and the positions of the old ring must not carry over.
+	 */
+	ac->port[dir].dsp_buf = 0;
+	atomic_set(&ac->port[dir].hw_ptr, 0);
 
 	spin_unlock_irqrestore(&ac->lock, flags);
 
