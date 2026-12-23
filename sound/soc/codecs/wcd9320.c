@@ -32,6 +32,7 @@
  */
 #include <linux/bitops.h>
 #include <linux/clk.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
@@ -200,6 +201,12 @@ struct wcd9320_dai_data {
 	struct list_head slim_ch_list;
 	struct slim_stream_config sconfig;
 	struct slim_stream_runtime *sruntime;
+	/* ports connected (slim_stream_prepare()), channels may be removed */
+	bool ports_connected;
+	/* RX ports whose "port closed" interrupt is still to come */
+	unsigned long closing_ports;
+	struct completion ports_closed;
+	struct device *dev;	/* for messages */
 	bool stream_on;
 };
 
@@ -1884,6 +1891,8 @@ static void wcd9320_codec_enable_int_port(struct wcd9320 *wcd,
 	}
 }
 
+static void wcd9320_slim_stream_disconnect(struct wcd9320_dai_data *dai_data);
+
 /*
  * taiko_codec_enable_slimrx(). The vendor code also sets up and tears down
  * the SLIMbus channels here; with the mainline SLIMbus stream API that is
@@ -1897,6 +1906,8 @@ static int wcd9320_codec_enable_slimrx(struct snd_soc_dapm_widget *w,
 
 	if (event == SND_SOC_DAPM_POST_PMU)
 		wcd9320_codec_enable_int_port(wcd, &wcd->dai[w->shift]);
+	else if (event == SND_SOC_DAPM_POST_PMD)
+		wcd9320_slim_stream_disconnect(&wcd->dai[w->shift]);
 
 	return 0;
 }
@@ -3262,19 +3273,49 @@ static int wcd9320_set_rxsb_port_format(struct snd_soc_dai *dai, u8 bit_sel)
 	return 0;
 }
 
+/* vendor SLIM_CLOSE_TIMEOUT: bound of the wait for the ports to close */
+#define WCD9320_PORT_CLOSE_TIMEOUT_MS	1000
+
+/*
+ * A port closes when the ADSP has taken its channel out of the frame, a few
+ * ms after the AFE port stopped. DISCONNECT_PORT sent before that, while the
+ * port is still closing, now and then latches "underflow" together with the
+ * port closed interrupt. The vendor driver waits for the interrupt too.
+ */
 static void wcd9320_slim_stream_stop(struct wcd9320_dai_data *dai_data)
 {
 	if (!dai_data->stream_on)
 		return;
 
+	if (dai_data->sconfig.direction == SNDRV_PCM_STREAM_PLAYBACK) {
+		reinit_completion(&dai_data->ports_closed);
+		WRITE_ONCE(dai_data->closing_ports,
+			   dai_data->sconfig.port_mask >> WCD9320_RX_START);
+	}
 	slim_stream_disable(dai_data->sruntime);
-	slim_stream_unprepare(dai_data->sruntime);
 	dai_data->stream_on = false;
+}
+
+static void wcd9320_slim_stream_disconnect(struct wcd9320_dai_data *dai_data)
+{
+	if (!dai_data->ports_connected || dai_data->stream_on)
+		return;
+
+	if (READ_ONCE(dai_data->closing_ports) &&
+	    !wait_for_completion_timeout(&dai_data->ports_closed,
+			msecs_to_jiffies(WCD9320_PORT_CLOSE_TIMEOUT_MS)))
+		dev_err(dai_data->dev,
+			"SLIM RX ports %#lx did not close\n",
+			READ_ONCE(dai_data->closing_ports));
+
+	slim_stream_unprepare(dai_data->sruntime);
+	dai_data->ports_connected = false;
 }
 
 static void wcd9320_slim_stream_free(struct wcd9320_dai_data *dai_data)
 {
 	wcd9320_slim_stream_stop(dai_data);
+	wcd9320_slim_stream_disconnect(dai_data);
 
 	if (dai_data->sruntime) {
 		slim_stream_free(dai_data->sruntime);
@@ -3555,16 +3596,21 @@ static int wcd9320_dai_prepare(struct snd_pcm_substream *substream,
 	if (dai_data->stream_on)
 		return 0;
 
-	ret = slim_stream_prepare(dai_data->sruntime, &dai_data->sconfig);
-	if (ret) {
-		dev_err(wcd->dev, "SLIMbus stream prepare failed: %d\n", ret);
-		return ret;
+	if (!dai_data->ports_connected) {
+		ret = slim_stream_prepare(dai_data->sruntime,
+					  &dai_data->sconfig);
+		if (ret) {
+			dev_err(wcd->dev, "SLIMbus stream prepare failed: %d\n",
+				ret);
+			return ret;
+		}
+		dai_data->ports_connected = true;
 	}
 
 	ret = slim_stream_enable(dai_data->sruntime);
 	if (ret) {
 		dev_err(wcd->dev, "SLIMbus stream enable failed: %d\n", ret);
-		slim_stream_unprepare(dai_data->sruntime);
+		wcd9320_slim_stream_disconnect(dai_data);
 		return ret;
 	}
 
@@ -3578,7 +3624,15 @@ static int wcd9320_dai_hw_free(struct snd_pcm_substream *substream,
 {
 	struct wcd9320 *wcd = snd_soc_component_get_drvdata(dai->component);
 
-	wcd9320_slim_stream_free(&wcd->dai[dai->id]);
+	/*
+	 * The AFE port is still running here, so the RX ports cannot close
+	 * yet: playback only removes its channels and disconnects from the
+	 * AIF widget, which DAPM powers down after the AFE port stopped.
+	 */
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+		wcd9320_slim_stream_stop(&wcd->dai[dai->id]);
+	else
+		wcd9320_slim_stream_free(&wcd->dai[dai->id]);
 
 	return 0;
 }
@@ -3688,6 +3742,8 @@ static int wcd9320_dai_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 		wcd9320_slim_stream_stop(dai_data);
+		if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+			wcd9320_slim_stream_disconnect(dai_data);
 		break;
 	default:
 		break;
@@ -4168,6 +4224,14 @@ static void wcd9320_slimbus_irq(struct wcd9320 *wcd)
 					tx ? "TX" : "RX", port_id, val);
 		}
 
+		if (!tx && (val & WCD9320_SLIM_IRQ_PORT_CLOSED)) {
+			struct wcd9320_dai_data *pb = &wcd->dai[AIF1_PB];
+
+			if (test_and_clear_bit(port_id, &pb->closing_ports) &&
+			    !READ_ONCE(pb->closing_ports))
+				complete(&pb->ports_closed);
+		}
+
 		regmap_write(wcd->if_regmap,
 			     WCD9320_SLIM_PGD_PORT_INT_CLR_RX_0 + j / 8,
 			     BIT(j % 8));
@@ -4638,6 +4702,8 @@ static int wcd9320_device_up(struct wcd9320 *wcd)
 	wcd9320_irq_init(wcd);
 
 	/* vendor taiko_rx_chs[] */
+	init_completion(&wcd->dai[AIF1_PB].ports_closed);
+	wcd->dai[AIF1_PB].dev = wcd->dev;
 	for (i = 0; i < WCD9320_RX_MAX; i++) {
 		wcd->rx_chs[i].port = WCD9320_RX_START + i;
 		wcd->rx_chs[i].shift = i;
