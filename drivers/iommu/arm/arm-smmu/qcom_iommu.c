@@ -657,6 +657,19 @@ static struct iommu_domain *qcom_iommu_domain_alloc_paging(struct device *dev)
 	return &qcom_domain->domain;
 }
 
+/*
+ * Drop the reference taken for page table maintenance. The OS-managed (GPU)
+ * instance autosuspends, so that a burst of unmaps from an idle GPU does not
+ * power cycle the instance (clocks, GDSC, RPM rail vote) once per call.
+ */
+static void qcom_iommu_rpm_put(struct qcom_iommu_dev *qcom_iommu)
+{
+	if (qcom_iommu->non_secure)
+		pm_runtime_put_autosuspend(qcom_iommu->dev);
+	else
+		pm_runtime_put_sync(qcom_iommu->dev);
+}
+
 static void qcom_iommu_domain_free(struct iommu_domain *domain)
 {
 	struct qcom_iommu_domain *qcom_domain = to_qcom_iommu_domain(domain);
@@ -786,7 +799,7 @@ static size_t qcom_iommu_unmap(struct iommu_domain *domain, unsigned long iova,
 	spin_lock_irqsave(&qcom_domain->pgtbl_lock, flags);
 	ret = ops->unmap_pages(ops, iova, pgsize, pgcount, gather);
 	spin_unlock_irqrestore(&qcom_domain->pgtbl_lock, flags);
-	pm_runtime_put_sync(qcom_domain->iommu->dev);
+	qcom_iommu_rpm_put(qcom_domain->iommu);
 
 	return ret;
 }
@@ -801,7 +814,7 @@ static void qcom_iommu_flush_iotlb_all(struct iommu_domain *domain)
 
 	pm_runtime_get_sync(qcom_domain->iommu->dev);
 	qcom_iommu_tlb_sync(pgtable->cookie);
-	pm_runtime_put_sync(qcom_domain->iommu->dev);
+	qcom_iommu_rpm_put(qcom_domain->iommu);
 }
 
 static void qcom_iommu_iotlb_sync(struct iommu_domain *domain,
@@ -1248,6 +1261,12 @@ static int qcom_iommu_device_probe(struct platform_device *pdev)
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		return ret;
+
+	if (qcom_iommu->non_secure) {
+		/* As arm-smmu does: don't bounce runpm on map/unmap bursts */
+		pm_runtime_set_autosuspend_delay(dev, 20);
+		pm_runtime_use_autosuspend(dev);
+	}
 
 	/* register context bank devices, which are child nodes: */
 	ret = devm_of_platform_populate(dev);
