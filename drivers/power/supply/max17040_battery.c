@@ -172,6 +172,12 @@ struct max17040_chip {
 	 * max17040_configure().
 	 */
 	u32 vreset_mv;
+	/*
+	 * "pantech,soc-empty-permille" / "pantech,soc-full-permille": gauge
+	 * readings shown as 0 % and 100 % (both 0 = the reading is shown as it is)
+	 */
+	u32 soc_empty;
+	u32 soc_full;
 	/* the work has read the level at least once */
 	bool soc_sampled;
 };
@@ -231,6 +237,15 @@ static int max17040_get_soc(struct max17040_chip *chip)
 	if (ret)
 		return ret;
 
+	if (chip->soc_full > chip->soc_empty) {
+		/* stock max17058_battery_pantech.c: OEM_SOC(), OEM_STD_ADJUSED_SOC() */
+		int oem = (soc >> 8) * 500 + (((soc & 0xff) * 500) >> 8);
+		int adj = (oem - (int)chip->soc_empty * 100) * 100 /
+			  ((int)(chip->soc_full - chip->soc_empty) * 100);
+
+		return clamp(adj, 0, 100);
+	}
+
 	return soc >> (chip->quirk_double_soc ? 9 : 8);
 }
 
@@ -280,6 +295,15 @@ static int max17040_get_of_data(struct max17040_chip *chip)
 				      rcomp[0] << 8;
 	} else if (rcomp_len > 0) {
 		dev_err(dev, "maxim,rcomp has incorrect length\n");
+		return -EINVAL;
+	}
+
+	device_property_read_u32(dev, "pantech,soc-empty-permille",
+				 &chip->soc_empty);
+	device_property_read_u32(dev, "pantech,soc-full-permille",
+				 &chip->soc_full);
+	if (chip->soc_empty > 1000 || chip->soc_full > 1000) {
+		dev_err(dev, "pantech,soc-*-permille out of bounds\n");
 		return -EINVAL;
 	}
 

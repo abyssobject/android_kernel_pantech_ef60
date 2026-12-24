@@ -486,6 +486,14 @@
 			/* stock max17058_battery_pantech.c: soc = raw / 512 */
 			maxim,double-soc;
 			/*
+			 * Stock max17058_battery_pantech.c, EF60S (same numbers
+			 * in the shipped 3.4.0 kernel): a reading of 4.2 % is
+			 * shown as 0 % and 96 % as 100 %, so that Android powers
+			 * the phone off while the cell can still carry the load.
+			 */
+			pantech,soc-empty-permille = <42>;
+			pantech,soc-full-permille = <960>;
+			/*
 			 * The stock boot loader writes RCOMP 0x51 on every boot
 			 * (aboot: CONFIG <- 51 1e) and the stock kernel leaves it
 			 * (OEM_BATTERY_STD_RCOMP 0x51). Without this property the
