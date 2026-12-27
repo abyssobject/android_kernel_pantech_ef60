@@ -9,6 +9,7 @@
 #include <linux/device.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <sound/pcm.h>
 #include <sound/soc.h>
 #include <sound/pcm_params.h>
@@ -31,6 +32,8 @@ struct q6afe_dai_data {
 	struct q6afe_port *port[AFE_PORT_MAX];
 	struct q6afe_port_config port_config[AFE_PORT_MAX];
 	bool is_port_started[AFE_PORT_MAX];
+	/* what a started port was started with */
+	struct q6afe_port_config started_config[AFE_PORT_MAX];
 	struct q6afe_dai_priv_data priv[AFE_PORT_MAX];
 };
 
@@ -405,6 +408,17 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 	int rc;
 
 	if (dai_data->is_port_started[dai->id]) {
+		/*
+		 * Prepare also runs on the restart after an underrun. A port
+		 * that already runs with this config stays up: restarting it
+		 * takes the SLIMbus port of the codec down under a stream that
+		 * is not set up again, and playback stays silent from then on.
+		 */
+		if (!memcmp(&dai_data->started_config[dai->id],
+			    &dai_data->port_config[dai->id],
+			    sizeof(dai_data->port_config[dai->id])))
+			return 0;
+
 		/* stop the port and restart with new port config */
 		rc = q6afe_port_stop(dai_data->port[dai->id]);
 		if (rc < 0) {
@@ -462,6 +476,8 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 		return rc;
 	}
 	dai_data->is_port_started[dai->id] = true;
+	memcpy(&dai_data->started_config[dai->id], &dai_data->port_config[dai->id],
+	       sizeof(dai_data->port_config[dai->id]));
 
 	return 0;
 }
